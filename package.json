@@ -1,12 +1,13 @@
 {
   "name": "w-process-status",
-  "version": "1.0.81",
+  "version": "1.0.82",
+  "description": "查詢Windows指定名稱程序之狀態、記憶體與父行程",
   "main": "dist/w-process-status.umd.js",
   "dependencies": {
-    "wsemi": "^1.9.106"
+    "wsemi": "^1.9.107"
   },
   "devDependencies": {
-    "w-package-tools": "^1.1.36"
+    "w-package-tools": "^1.1.37"
   },
   "scripts": {
     "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",
@@ -23,7 +24,12 @@
     "process",
     "status",
     "windows",
-    "nodejs"
+    "nodejs",
+    "process-list",
+    "pid",
+    "parent-process",
+    "程序狀態",
+    "孤兒行程"
   ],
   "author": "yuda-lyu(semisphere)",
   "license": "MIT"

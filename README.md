@@ -8,8 +8,26 @@ A tool for processStatus.
 [![npm download](https://img.shields.io/npm/dm/w-process-status.svg)](https://npmjs.org/package/w-process-status) 
 [![jsdelivr download](https://img.shields.io/jsdelivr/npm/hm/w-process-status.svg)](https://www.jsdelivr.com/package/npm/w-process-status)
 
-## Documentation
-To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-process-status/global.html).
+## 定位
+查詢Windows指定名稱程序之狀態、記憶體與父行程
+
+## 何時用 / 不適用
+- 適用:依映像名稱查詢 Windows 程序之 pid、記憶體、使用者、狀態與執行檔路徑
+- 適用:以 `parentAlive === false` 搭配路徑條件找出父行程已死之孤兒程序
+- 適用:檢查某支程式是否仍在執行
+- 不適用:非 Windows 環境
+- 不適用:列出本機全部程序或終止程序,請用 `wsemi` 之 `execProcessList`、`execProcessKillPid`
+- 不適用:主機整體之 CPU、記憶體與磁碟資訊,請用 `w-sysmonitor`
+
+## API 一覽
+<!-- wpt:api:start files=WProcessStatus.mjs,ensureBins.mjs -->
+
+| 名稱 | 參數 | 說明 |
+| --- | --- | --- |
+| WProcessStatus | name, [opt], [opt.timeout] | 列出指定程序名稱的pid與狀態之清單 |
+| ensureBins | [opt] | 取得本套件之外部執行檔processStatus.exe: 首次使用時下載(或自鏡像取得)並以bin/manifest.json之SHA-256與大小校驗, 之後自快取取得(亦校驗) |
+
+<!-- wpt:api:end -->
 
 ## Core
 > `w-process-status` is based on the `psutil` in `python`, and only run in `Windows`.
@@ -19,6 +37,17 @@ To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-
 ### Using npm(ES6 module):
 ```alias
 npm i w-process-status
+```
+
+## 用法
+僅 Windows;首次使用會自 GitHub 下載 `processStatus.exe`(離線部署見〈外部執行檔〉)。
+
+```alias
+import WProcessStatus from 'w-process-status'
+
+let rs = await WProcessStatus('node.exe')
+console.log(rs.map((v) => ({ pid: v.pid, ram: v.ram, status: v.status, parentAlive: v.parentAlive })))
+// => 各node.exe程序一項, 欄位值隨主機而異
 ```
 
 ## 外部執行檔
@@ -142,3 +171,6 @@ test()
         console.log(err)
     })
 ```
+
+## Documentation
+To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-process-status/global.html).
