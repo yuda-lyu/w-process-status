@@ -276,7 +276,7 @@ describe('WProcessStatus', function() {
     async function failWithFpIn(fnData) {
         let writeBak = fs.writeFileSync
         fs.writeFileSync = function(fp, data, ...rest) {
-            if (String(fp).endsWith('_fpIn.json')) {
+            if (/fpIn/.test(path.basename(String(fp)))) {
                 data = fnData(data)
                 if (data === null) {
                     return //不寫入, 執行檔讀不到輸入
@@ -326,6 +326,185 @@ describe('WProcessStatus', function() {
         assert.strict.ok(m[1].startsWith(`error: [Errno 2] No such file or directory: '${root}`), m[1])
     })
 
+    //暫存檔(交換用json)殘留檢查: 檔名含fpIn或fpOut者(正常與失敗路徑皆須清除)
+    function leftovers(fd = fdTmpAbs) {
+        return fs.readdirSync(fd).filter((v) => /fpIn|fpOut/.test(v))
+    }
+
+    //callWithOutput, 令WProcessStatus讀到指定之執行檔輸出文字(攔截fs.readFileSync對fpOut之讀取, 其餘照常), 回傳reject之值(未reject回傳null)
+    async function callWithOutput(text) {
+        let readBak = fs.readFileSync
+        fs.readFileSync = function(fp, ...rest) {
+            if (/fpOut/.test(path.basename(String(fp)))) {
+                return text
+            }
+            return readBak.call(this, fp, ...rest)
+        }
+        try {
+            return await WProcessStatus('System').then(() => null, (e) => e)
+        }
+        finally {
+            fs.readFileSync = readBak
+        }
+    }
+
+    it('暫存檔: 於os.tmpdir()下由genTmpFilePath產生(_wps_fpIn_與_wps_fpOut_前綴, .json), 兩者相異, 呼叫結束後皆已清除', async function() {
+        let got = { fpIn: null, fpOut: null }
+        let writeBak = fs.writeFileSync
+        let readBak = fs.readFileSync
+        fs.writeFileSync = function(fp, ...rest) {
+            if (/fpIn/.test(path.basename(String(fp)))) {
+                got.fpIn = String(fp)
+            }
+            return writeBak.call(this, fp, ...rest)
+        }
+        fs.readFileSync = function(fp, ...rest) {
+            if (/fpOut/.test(path.basename(String(fp)))) {
+                got.fpOut = String(fp)
+            }
+            return readBak.call(this, fp, ...rest)
+        }
+        let rs = null
+        try {
+            rs = await WProcessStatus('System')
+        }
+        finally {
+            fs.writeFileSync = writeBak
+            fs.readFileSync = readBak
+        }
+        assert.strict.ok(Array.isArray(rs))
+        assert.strict.ok(got.fpIn && got.fpOut, JSON.stringify(got))
+        assert.strict.notEqual(got.fpIn, got.fpOut)
+
+        //位於os.tmpdir()(測試把TEMP導到fdTmpAbs), 檔名為前綴加pid、亂數段與.json
+        assert.strict.deepEqual(path.dirname(got.fpIn).toLowerCase(), fdTmpAbs.toLowerCase())
+        assert.strict.deepEqual(path.dirname(got.fpOut).toLowerCase(), fdTmpAbs.toLowerCase())
+        assert.strict.match(path.basename(got.fpIn), /^_wps_fpIn_\d+\.[0-9A-Za-z]{8}\.json$/)
+        assert.strict.match(path.basename(got.fpOut), /^_wps_fpOut_\d+\.[0-9A-Za-z]{8}\.json$/)
+
+        //清除: 兩檔皆不存在, 暫存夾無殘留
+        assert.strict.deepEqual(fs.existsSync(got.fpIn), false)
+        assert.strict.deepEqual(fs.existsSync(got.fpOut), false)
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('暫存檔: 執行檔內部失敗或輸出非陣列而reject時亦已清除', async function() {
+        let err1 = await failWithFpIn(() => '{')
+        assert.strict.ok(typeof err1 === 'string', String(err1))
+        assert.strict.deepEqual(leftovers(), [])
+        let err2 = await callWithOutput('"abc"')
+        assert.strict.ok(typeof err2 === 'string', String(err2))
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('暫存夾路徑含中文與空白時查詢正常(路徑經base64傳給執行檔, 執行檔寫出之json讀回)', async function() {
+        let envBak = { TEMP: process.env.TEMP, TMP: process.env.TMP }
+        let fdZh = path.join(fdTmpAbs, '測試 中文 資料夾')
+        fs.mkdirSync(fdZh, { recursive: true })
+        process.env.TEMP = fdZh
+        process.env.TMP = fdZh
+        let rs = null
+        try {
+            rs = await WProcessStatus('System')
+        }
+        finally {
+            process.env.TEMP = envBak.TEMP
+            process.env.TMP = envBak.TMP
+        }
+        assert.strict.ok(Array.isArray(rs))
+        assert.strict.deepEqual(rs.find((v) => v.pid === 4).name, 'System')
+        assert.strict.deepEqual(leftovers(fdZh), [])
+    })
+
+    it('opt: 只讀一般物件之自有屬性(輸入參數之檢測機制 V4), 類別實例、繼承之timeout不生效, 無原型之一般物件生效', async function() {
+        class Opt {
+            constructor() {
+                this.timeout = 1
+            }
+        }
+        let inh = Object.create({ timeout: 1 })
+        let arr = Object.assign([], { timeout: 1 })
+        for (let opt of [new Opt(), inh, arr]) {
+            let rs = await WProcessStatus('System', opt).then((v) => v, (e) => e)
+            assert.strict.ok(Array.isArray(rs), `opt[${Object.prototype.toString.call(opt)}] => ${String(rs)}`)
+        }
+        let np = Object.assign(Object.create(null), { timeout: 1 })
+        let err = await WProcessStatus('System', np).then(() => null, (e) => e)
+        assert.strict.match(String(err), /^timeout\[1ms\]/)
+
+        //自有之存取器(不可列舉)回傳有效值者生效, 且getter只被呼叫一次(每鍵只取一次)
+        let n = 0
+        let acc = Object.defineProperty({}, 'timeout', {
+            enumerable: false,
+            get: () => {
+                n++
+                return 1
+            },
+        })
+        let err2 = await WProcessStatus('System', acc).then(() => null, (e) => e)
+        assert.strict.match(String(err2), /^timeout\[1ms\]/)
+        assert.strict.deepEqual(n, 1)
+    })
+
+    it('逾時等執行檔失敗時不經console輸出外來錯誤原文(診斷輸出與遮罩 D2、D3), 錯誤只經reject交使用端', async function() {
+        let names = ['log', 'info', 'warn', 'error', 'debug']
+        let bak = {}
+        let calls = []
+        for (let k of names) {
+            bak[k] = console[k]
+            console[k] = (...a) => {
+                calls.push([k, a.map((v) => String(v)).join(' ')])
+            }
+        }
+        let err = null
+        try {
+            err = await WProcessStatus('System', { timeout: 1 }).then(() => null, (e) => e)
+        }
+        finally {
+            for (let k of names) {
+                console[k] = bak[k]
+            }
+        }
+        assert.strict.match(String(err), /^timeout\[1ms\]/)
+        assert.strict.deepEqual(calls, [])
+    })
+
+    it('output: 執行檔寫出之json非陣列(含解析失敗, 空檔)時reject, 字串與數字之原值帶入訊息, 物件與null為空', async function() {
+        let s = 'is not an array, state[success]' //執行檔正常結束時於stdout印success(state)
+        assert.strict.deepEqual(await callWithOutput('"abc"'), `output[abc] ${s}`)
+        assert.strict.deepEqual(await callWithOutput('123'), `output[123] ${s}`)
+        assert.strict.deepEqual(await callWithOutput('1.5'), `output[1.5] ${s}`)
+        assert.strict.deepEqual(await callWithOutput('{"a":1}'), `output[] ${s}`)
+        assert.strict.deepEqual(await callWithOutput('null'), `output[] ${s}`)
+        assert.strict.deepEqual(await callWithOutput('true'), `output[] ${s}`)
+        assert.strict.deepEqual(await callWithOutput('{bad'), `output[] ${s}`)
+        assert.strict.deepEqual(await callWithOutput(''), `output[] ${s}`)
+    })
+
+    it('output: 非陣列之原值經與state相同之整理(遮憑證, 控制字元, 長度上限200個code point), 路徑不遮', async function() {
+        let s = 'is not an array, state[success]'
+
+        //遮憑證(網址帳密, 鍵值對, Bearer), 儲存路徑不遮(Q3)
+        let c = 'error: connect postgres://u1:pw1234@db:5432/a failed password=abc123 Bearer tok.en.1 at C:\\Users\\x\\a.json'
+        let m = String(await callWithOutput(JSON.stringify(c))).match(/^output\[(.*)\] is not an array, state\[success\]$/)
+        assert.strict.ok(m)
+        for (let v of ['pw1234', 'abc123', 'tok.en.1']) {
+            assert.strict.ok(!m[1].includes(v), m[1])
+        }
+        assert.strict.ok(m[1].includes('postgres://***@db:5432/a'), m[1])
+        assert.strict.ok(m[1].endsWith('at C:\\Users\\x\\a.json'), m[1])
+
+        //控制字元: 空白類(換行, U+2028)壓成一個空白, 其餘(C1, 雙向覆寫, 零寬)換成?, 不得外洩可使日誌斷行或隱藏內容之字元
+        let t = 'a\u2028b\u202Ec\u0085d\r\ne\u200Bf\u0000g'
+        let r = String(await callWithOutput(JSON.stringify(t)))
+        assert.strict.deepEqual(r, `output[a b?c?d e?f?g] ${s}`)
+
+        //長度上限: 200個code point, 超過截斷並接...(不切開代理對)
+        assert.strict.deepEqual(await callWithOutput(JSON.stringify('x'.repeat(300))), `output[${'x'.repeat(200)}...] ${s}`)
+        assert.strict.deepEqual(await callWithOutput(JSON.stringify('😀'.repeat(250))), `output[${'😀'.repeat(200)}...] ${s}`)
+        assert.strict.deepEqual(await callWithOutput(JSON.stringify('x'.repeat(200))), `output[${'x'.repeat(200)}] ${s}`)
+    })
+
 })
 
 
@@ -346,8 +525,67 @@ describe('fmtState', function() {
         assert.strict.deepEqual(fmtState('中'.repeat(250)), '中'.repeat(200) + '...')
     })
 
-    it('換行與控制字元換成空白並收斂, 頭尾空白去除', function() {
-        assert.strict.deepEqual(fmtState('  error: a\r\nb\tc\u001b[31md\u0000e  '), 'error: a b c [31md e')
+    it('空白類(換行, Tab等)壓成一個空白並收斂, 頭尾空白去除; 其餘控制字元換成?(maskDiagCtrl)', function() {
+        assert.strict.deepEqual(fmtState('  error: a\r\nb\tc\u001b[31md\u0000e  '), 'error: a b c?[31md?e')
+
+        //多行state之可讀性: 各種換行與連續空白皆為一個空白
+        assert.strict.deepEqual(fmtState('line1\nline2\r\n\r\nline3\t\tx\vy\fz\rw'), 'line1 line2 line3 x y z w')
+        assert.strict.deepEqual(fmtState('\n\n  a  b  \n'), 'a b')
+        assert.strict.deepEqual(fmtState(' \t\r\n '), '')
+    })
+
+    it('C1控制字元、雙向覆寫與隔離、零寬字元、BOM、U+2028與U+2029不外洩(診斷輸出與遮罩 maskDiagCtrl規則)', function() {
+        let table = [
+            ['a\u0085b', 'a?b'], //NEL(C1)
+            ['a\u009Bb', 'a?b'], //CSI(C1)
+            ['a\u0080b\u009Fc', 'a?b?c'], //C1之兩端
+            ['a\u{202E}b', 'a?b'], //雙向覆寫(RLO)
+            ['a\u{202A}b\u{202C}c\u{2066}d\u{2069}e', 'a?b?c?d?e'], //雙向覆寫與隔離之兩端
+            ['a\u{200B}b\u{200C}c\u{200D}d\u{200E}e\u{200F}f', 'a?b?c?d?e?f'], //零寬與方向標記
+            ['a\u{AD}b', 'a?b'], //軟連字號
+            ['a\u{FEFF}b', 'a b'], //BOM(屬\s, 與空白類同為一個空白)
+            ['a\u{2028}b\u{2029}c', 'a b c'], //行分隔與段分隔(屬\s)
+            ['a\u007Fb', 'a?b'], //DEL
+            ['a\u0001b\u001Fc', 'a?b?c'], //C0
+            ['a\u{E0041}b', 'a?b'], //標籤字元(平面14, Cf)
+            ['\u{202E}error', '?error'],
+        ]
+        for (let [v, expected] of table) {
+            assert.strict.deepEqual(fmtState(v), expected, JSON.stringify(v))
+        }
+    })
+
+    it('所有Cc、Cf、Zl、Zp字元皆不殘留於結果(逐一列舉全部碼位)', function() {
+        let reBad = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+        let n = 0
+        for (let cp = 0; cp <= 0x10FFFF; cp++) {
+            if (cp >= 0xD800 && cp <= 0xDFFF) {
+                continue
+            }
+            let c = String.fromCodePoint(cp)
+            if (!reBad.test(c)) {
+                continue
+            }
+            n++
+            let r = fmtState(`a${c}b`)
+            assert.strict.ok(!reBad.test(r), `U+${cp.toString(16).toUpperCase()} => ${JSON.stringify(r)}`)
+            assert.strict.ok(/^a[ ?]b$/.test(r), `U+${cp.toString(16).toUpperCase()} => ${JSON.stringify(r)}`)
+        }
+        assert.strict.ok(n > 150, `n[${n}]`) //列舉到之字元數須合理(空集合即列舉壞了)
+    })
+
+    it('遮罩前先取前2000個字元(UTF-16碼元)為視窗, 其後之內容不計', function() {
+        assert.strict.deepEqual(fmtState('x' + ' '.repeat(1998) + 'yz'), 'x y') //視窗恰含y(索引1999), 不含z
+        assert.strict.deepEqual(fmtState('x' + ' '.repeat(1999) + 'yz'), 'x') //視窗止於空白
+    })
+
+    it('遮憑證不因其前後有控制字元或換行而失效', function() {
+        let s = fmtState('error: password=\u{202E}abc123 and\nBearer\n\ttok.en.1 end')
+        assert.strict.ok(!s.includes('abc123'), s)
+        assert.strict.ok(!s.includes('tok.en.1'), s)
+        assert.strict.deepEqual(s.includes('\n'), false)
+        assert.strict.ok(s.startsWith('error: password=***'), s)
+        assert.strict.ok(s.includes('Bearer ***'), s)
     })
 
     it('遮憑證(網址帳密, 鍵值對, Bearer), 儲存路徑不遮', function() {

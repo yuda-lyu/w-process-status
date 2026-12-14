@@ -1,14 +1,12 @@
-import path from 'path'
-import os from 'os'
 import fs from 'fs'
 import process from 'process'
-import genID from 'wsemi/src/genID.mjs'
-import str2b64 from 'wsemi/src/str2b64.mjs'
-import j2o from 'wsemi/src/j2o.mjs'
+import genTmpFilePath from 'wsemi/src/genTmpFilePath.mjs'
+import obj2b64 from 'wsemi/src/obj2b64.mjs'
+import fsReadJson from 'wsemi/src/fsReadJson.mjs'
+import fsDeleteFile from 'wsemi/src/fsDeleteFile.mjs'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
 import isestr from 'wsemi/src/isestr.mjs'
 import isarr from 'wsemi/src/isarr.mjs'
-import isobj from 'wsemi/src/isobj.mjs'
-import cstr from 'wsemi/src/cstr.mjs'
 import execProcess from 'wsemi/src/execProcess.mjs'
 import autoDownloadFiles from './autoDownloadFiles.mjs'
 import ensureBins from './ensureBins.mjs'
@@ -32,8 +30,8 @@ function isWindows() {
  *
  * @param {String} name 輸入程序名稱字串
  * @param {Object} [opt={}] 輸入設定物件，預設{}
- * @param {Number} [opt.timeout=null] 輸入執行檔逾時毫秒數，須為有效數字且大於0，逾時即關閉執行檔(含其子程序)並reject`timeout[Nms]:...`，未給或非預期之輸入(0、負數、Infinity、非數字字串、opt非物件等)皆視為不限時，預設null
- * @returns {Promise} 回傳Promise，resolve回傳清單陣列，各項含name、pid、ram、username、status、exe、ppid、parentAlive，reject回傳錯誤訊息；執行檔內部失敗時訊息帶上其回報之state(整理後至多200字元)，例如`output[] is not an array, state[error: ...]`
+ * @param {Number} [opt.timeout=null] 輸入執行檔逾時毫秒數，須為有效數字且大於0，逾時即關閉執行檔(含其子程序)並reject`timeout[Nms]:...`，未給或非預期之輸入(0、負數、Infinity、非數字字串等)皆視為不限時；opt須為一般物件(原型為Object.prototype或null)且只讀其自有屬性timeout，opt為類別實例、陣列、函數、含繼承鍵之物件等非一般物件，或讀取timeout拋錯時，視為未給(不限時)，預設null
+ * @returns {Promise} 回傳Promise，resolve回傳清單陣列，各項含name、pid、ram、username、status、exe、ppid、parentAlive，reject回傳錯誤訊息；執行檔內部失敗時訊息帶上其回報之state與其輸出之原值(皆為外來值，經整理：遮憑證、控制字元換成?或空白、至多200字元)，例如`output[] is not an array, state[error: ...]`
  * @example
  *
  * async function test() {
@@ -106,17 +104,9 @@ async function WProcessStatus(name, opt = {}) {
     let prog = fpExe
     // console.log('prog', prog)
 
-    //fdTmp, 暫存json檔寫作業系統暫存資料夾, 不寫prog所在之快取資料夾(快取內容由清單校驗, 且可能為共用或唯讀)
-    let fdTmp = os.tmpdir()
-
-    //id
-    let id = genID()
-
-    //fpIn
-    let fpIn = path.join(fdTmp, `_${id}_fpIn.json`)
-
-    //fpOut
-    let fpOut = path.join(fdTmp, `_${id}_fpOut.json`)
+    //fpIn與fpOut, 暫存json檔路徑由wsemi之genTmpFilePath產生(檔名為前綴加pid與亂數段, 位於作業系統暫存資料夾, 供事後辨識殘留檔之擁有者行程), 不寫prog所在之快取資料夾(快取內容由清單校驗, 且可能為共用或唯讀)
+    let fpIn = genTmpFilePath('json', { prefix: '_wps_fpIn_' })
+    let fpOut = genTmpFilePath('json', { prefix: '_wps_fpOut_' })
 
     //rIn
     let rIn = {
@@ -135,56 +125,41 @@ async function WProcessStatus(name, opt = {}) {
     // console.log('inp', inp)
 
     //input to b64
-    let cInput = JSON.stringify(inp)
-    let b64Input = str2b64(cInput)
+    let b64Input = obj2b64(inp)
 
-    //timeout, 取自opt, 未給或非預期之輸入(含opt本身不是一般物件, 讀取拋錯)皆為null, 由execProcess視為不限時(輸入參數之檢測機制K3、V4)
-    let timeout = null
-    try {
-        timeout = isobj(opt) ? opt.timeout : null
-    }
-    catch (err) {}
+    //timeout, 經getOptReader取自opt(只讀一般物件之自有屬性, 每鍵只取一次), 未給或非預期之輸入(含opt本身不是一般物件, 讀取拋錯)皆為undefined, 其值原樣交execProcess檢測, 未給與非預期者皆視為不限時(輸入參數之檢測機制K3、V4)
+    let rdOpt = getOptReader('w-process-status WProcessStatus', opt)
+    let timeout = rdOpt.read('timeout')
 
     //execProcess, 執行檔內部失敗時離開碼仍為0, 原因只印於stdout, 故保留state供錯誤訊息使用
+    //  失敗(含逾時)之原因只經reject交使用端, 不另以console輸出: 其內容為外部程序之輸出(外來值), 輸出至console會繞過對外錯誤值之處置(診斷輸出與遮罩D2、D3)
     await execProcess(prog, b64Input, { timeout })
         .then((res) => {
             state = fmtState(res)
         })
         .catch((err) => {
-            console.log('execProcess catch', err)
             errTemp = err.toString()
         })
 
-    //read output
+    //read output, 讀取或解析失敗(含檔案不存在)視為無輸出(null)
     let output = null
-    try {
-        let j = fs.readFileSync(fpOut, 'utf8')
-        // console.log('j', j)
-        output = j2o(j)
-        // console.log('output', output)
+    let rj = fsReadJson(fpOut)
+    if (!rj.error) {
+        output = rj.success
     }
-    catch (err) {}
 
-    //unlinkSync
-    try {
-        fs.unlinkSync(fpIn)
-    }
-    catch (err) {}
-
-    //unlinkSync
-    try {
-        fs.unlinkSync(fpOut)
-    }
-    catch (err) {}
+    //delete, 清除暫存檔, 失敗(如被占用)不影響回傳
+    fsDeleteFile(fpIn)
+    fsDeleteFile(fpOut)
 
     //check
     if (errTemp) {
         return Promise.reject(errTemp)
     }
 
-    //check
+    //check, 輸出之原值為外來值, 與state同經整理(遮憑證、控制字元、長度上限)後才帶入訊息
     if (!isarr(output)) {
-        return Promise.reject(`output[${cstr(output)}] is not an array, state[${state}]`)
+        return Promise.reject(`output[${fmtState(output)}] is not an array, state[${state}]`)
     }
 
     //rs

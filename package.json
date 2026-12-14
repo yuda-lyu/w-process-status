@@ -1,6 +1,6 @@
 {
   "name": "w-process-status",
-  "version": "1.0.88",
+  "version": "1.0.89",
   "description": "查詢Windows指定名稱程序之狀態、記憶體與父行程",
   "main": "dist/w-process-status.umd.js",
   "dependencies": {

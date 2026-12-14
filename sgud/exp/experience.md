@@ -2,6 +2,16 @@
 
 本檔記執行時之累積經驗,留給後續嘗試、執行、判斷.
 
+## 手寫碼改用 wsemi 既有函數與診斷輸出整理(ps896,2026-12-14)
+
+- **`maskDiagCtrl` 與 `maskDiagText` 分工**:`maskDiagText` 只遮憑證、**不處理內嵌控制字元**,`maskDiagCtrl` 把 Unicode `Cc`/`Cf`/`Zl`/`Zp` 全換成 `?`(含 C1、雙向控制、零寬、BOM、U+2028/2029,手寫之 C0＋DEL 範圍漏掉這些).整理順序定為「取前 2000 字元 → `\s+` 併單一空白 → `maskDiagCtrl` → `maskDiagText` → trim → `strTruncate(…, { byCodePoint: true })`」:先併空白使換行/tab 為一格空白而非 `?`;先遮控制字元再遮憑證,使控制字元夾在憑證中間時仍遮得到;最後才截斷,使送出者即遮罩後之文字.`\s` 含 U+FEFF、U+2028、U+2029(併為空白),U+0085 不在 `\s` 內(為 `?`).行為差異:C0 非空白控制字元(ESC、NUL 等)原換空白、現為 `?`.
+- **`getOptReader` 語意**:只讀一般物件(原型為 `Object.prototype` 或 `null`)之**自有屬性**;類別實例、陣列、函式、繼承而來之鍵一律視為「無此鍵」(不拋錯、不回顯值,dspec K3、K9、V4);自有存取器(getter)只呼叫一次、回傳值照常採用,getter 拋錯視為未給.改前之 `try { opt.timeout } catch` 會採用類別實例與繼承鍵,為行為收緊.須有案釘住「類別實例的 `timeout` 被忽略」「null 原型物件被採用」「getter 只呼叫一次」,否則 `getOptReader` 改回手寫讀取時測試仍綠.第 1 引數 tag 只進警告訊息前綴(須 `opt.debug === true` 且經 `rd(...)`、`rd.warn` 或 `known` 才輸出),本套件只用 `rd.read`,故對該引數之變異(`arg-undef`)必存活,屬等價:以「同一組 `opt` 形狀對兩種 tag 比對讀值、狀態、警告」證明,並以改用會警告之 `rd(...)` 為正向對照確認比對看得到 tag.
+- **逐字等價才換**:`JSON.stringify` ＋ `str2b64` → `obj2b64` 以 100,256 筆(固定 16×16 組:中文與空白、空字串、引號、反斜線、換行、NUL、U+2028/2029、孤立代理碼元、emoji、BOM、10 萬字元長字串;另固定種子隨機 10 萬組)比對舊寫法之 base64 逐字相同,0 筆不同;`Array.from` 切 200 個 code point 接 `...` → `strTruncate(…, 200, { byCodePoint: true })` 以 60,003 筆(長度 0~2000、邊界 198~203、代理對、孤立代理、組合字元、ZWJ 序列)比對 0 筆不同.比對腳本先以變異驗工具本身才採信「0 筆不同」:`obj2b64` 側少一欄位、多一空白、改一字元 3/3 判為不同;`strTruncate` 去掉 `byCodePoint`(改以 UTF-16 碼元計)200/200 判為不同(代理對被切開).
+- **暫存 json 檔名改由 `genTmpFilePath` 產生(落點本就是 `os.tmpdir()`)**:`genTmpFilePath('json', { prefix })` 回絕對路徑,檔名為「前綴＋pid＋`.`＋8 碼隨機＋`.json`」,故原釘住 `_fpIn.json` 結尾之攔截(令真執行檔自行失敗之測試用)改為以 `path.basename` 比對 `/fpIn/`.`fsReadJson` 回 `{ success }`/`{ error }`、剝 BOM、經共用之 `fs` 物件讀檔(測試可攔截);`fsDeleteFile` 回結果物件、不重試、不拋錯.舊文件曾寫「快取夾亦是暫存 json 落點」,屬過時敘述,已於規則帳本與 README 更正.
+- **`Write`/`Edit` 會把 `\uXXXX` 解成字元**:測試檔之雙向控制、零寬字元案在寫入後變成原字元(16 處),語法合法而測試照跑,但原始碼內留有不可見字元.一律寫 `\u{XXXX}`,寫完以 Grep 搜原字元範圍回驗(須 0 筆).
+- **變異檢查改檔案本身**:`mutcheck` 以「原地改寫 `src/` 再跑測試、跑完還原」進行,期間讀到之 `src/` 是帶變異之版本(例如 `genTmpFilePath('json', {  })` 缺前綴),不是壞掉;期間不得改 `src/` 與被測之測試檔,文件類(`sgud/`、報告)可並行寫.
+- **先紅後綠之取得方式**:先寫新測試、對未改之 `src/` 跑(首次 8 案紅,其一為自寫之錯誤期望——正常執行時執行檔印 `success`,`state` 為 `success` 而非空字串,改正後 7 案紅,皆對應本輪之行為差異),改完才轉綠.
+
 ## 離線缺檔訊息改結構欄位(eb1,2026-11-18)
 
 - wsemi 1.9.64 起 `E_OFFLINE_MISSING` 訊息不帶值(V20):原案以訊息驗 sha256、大小、快取路徑,改驗 `err.missing[0]` 之 `sha256`、`size`、`cachePath`、`mirrorPath`(未設鏡像為 `null`)、`url`,訊息只斷言含檔名且不含 sha256 與路徑;未設鏡像之案驗不到鏡像位置,故另有設了(不存在之)鏡像之案驗 `mirrorPath`.`WProcessStatus` 對 `autoDownloadFiles()` 之失敗不攔截,Error 原樣(帶 `code`、`missing`)向上拒絕,無須改碼.
