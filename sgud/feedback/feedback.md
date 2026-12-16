@@ -4,4 +4,5 @@
 
 | 日期 | 類別 | 對象 | 內容 | 依據 |
 |---|---|---|---|---|
+| 2026-12-15 | 處置 | wsemi | 次列(外來文字整理之單一函數)已由 wsemi 1.9.114 之 `maskDiagText` 三鍵(`maxInput`、`oneline`、`maxLen`)提供,本套件已改用 | `src/fmtState.mjs` |
 | 2026-12-14 | 自有套件 | wsemi | 建議新增單一函數,把「外來文字(外部程序輸出、外部回報之字串)」整理為可嵌入 reject 訊息之片段:取前 N 字元 → 連續空白併為一個空白 → `maskDiagCtrl` → `maskDiagText` → trim → `strTruncate`(`byCodePoint`).現須各套件自行組合,且順序有講究(先遮控制字元再遮憑證,使被控制字元夾住之憑證仍遮得到;先併空白使換行成一格空白而非 `?`;最後才截斷,使送出之文字即遮罩後之文字),組錯順序測試未必紅.`maskDiagText` 無併空白或截斷之選項,`getDiag` 之 `diag.mask` 亦只遮罩,故無現成單一實作可用(診斷輸出與遮罩 D1 要求單一實作) | 本套件 `src/fmtState.mjs`(五步組合,`test/WProcessStatus.test.mjs` 之 fmtState 案釘住順序:控制字元夾住憑證仍遮、2000 字元視窗、200 code point 上限);wsemi `maskDiagText.mjs` 之選項只有 `patterns`、`credPatterns` |

@@ -107,8 +107,8 @@ catch (err) {
 - 回收孤兒程序時，**只有 `parentAlive === false` 才可視為孤兒**，`null` 不可視為孤兒。建議再以 `exe` 限定自家執行檔路徑、必要時以 `status` 交叉確認後才處置。
 - 建立時間取自系統時鐘，父子行程建立之間若系統時間被往回調整，存活之父行程可能被誤判為 `false`。
 - `exe` 與 `parentAlive` 只對名稱相符之程序查詢，其值與呼叫當下之權限有關。
-- `opt.timeout`(毫秒，預設不限時)：執行檔超過時限即關閉(含其子程序)並 reject `timeout[Nms]:...`。未給或非預期之輸入(0、負數、`Infinity`、`'10s'` 等非數字字串)皆視為不限時；`opt` 須為一般物件(原型為 `Object.prototype` 或 `null`)且只讀其自有屬性 `timeout`，`opt` 為類別實例、陣列、函數、含繼承鍵之物件等非一般物件時，其 `timeout` 不採用(視為不限時)。已知限制：逾時被強制結束時，PyInstaller 單檔執行檔之解壓夾(暫存夾下之 `_MEI*`，每次約 14～15 MB，Python 3.13 建置之執行檔實測仍會殘留)不會自行清除，需由使用端或系統清理暫存夾；正常結束不會殘留。
-- 執行檔內部失敗時，reject 訊息帶上其回報之 `state`，例如 `output[] is not an array, state[error: ...]`；`state` 與 `output[...]` 內之原值(執行檔輸出非陣列時)皆來自外部程序，經整理後才帶入：遮憑證(網址帳密、`password=` 類鍵值對、Bearer；儲存路徑不遮)，換行、Tab 等空白類壓成一個空白，其餘控制字元(含 C1 控制字元、雙向覆寫與隔離、零寬字元、BOM)換成 `?`，並限制為最多 200 個 code point(超過接 `...`)。執行檔失敗或逾時之原因只經 reject 交給使用端，本套件不另輸出至 console。
+- `opt.timeout`(毫秒，預設不限時)：執行檔超過時限即關閉(含其子程序)並 reject `timeout[Nms]: ...`。未給或非預期之輸入(0、負數、`Infinity`、`'10s'` 等非數字字串)皆視為不限時；`opt` 須為一般物件(原型為 `Object.prototype` 或 `null`)且只讀其自有屬性 `timeout`，`opt` 為類別實例、陣列、函數、含繼承鍵之物件等非一般物件時，其 `timeout` 不採用(視為不限時)。已知限制：逾時被強制結束時，PyInstaller 單檔執行檔之解壓夾(暫存夾下之 `_MEI*`，每次約 14～15 MB，Python 3.13 建置之執行檔實測仍會殘留)不會自行清除，需由使用端或系統清理暫存夾；正常結束不會殘留。
+- 執行檔內部失敗時，reject 訊息帶上其回報之 `state`，例如 `output[] is not an array, state[error: ...]`；`state` 與 `output[...]` 內之原值(執行檔輸出非陣列時)皆來自外部程序，經整理後才帶入：遮憑證(網址帳密、`password=` 類鍵值對、Bearer；儲存路徑不遮)，換行、Tab 等空白類壓成一個空白，其餘控制字元(含 C1 控制字元、雙向覆寫與隔離、零寬字元、BOM)換成 `?`，並限制為最多 200 個 code point(超過接 `...`)。執行檔以非 0 離開碼結束、逾時或無法啟動時，reject 訊息為 `code[N]: ...`、`timeout[Nms]: ...`、`spawn[代碼]: ...`，前綴之後為執行檔之輸出，經同一整理(單行、遮憑證，含前綴最多 200 個 code point)。輸入用之暫存檔無法寫入(如磁碟已滿)時 reject `can not write input file: ...` 並清除該檔，不啟動執行檔。失敗之原因只經 reject 交給使用端，本套件不另輸出至 console。
 
 #### Example 2D:
 > **Link:** [[dev source code](https://github.com/yuda-lyu/w-process-status/blob/master/g-2d.mjs)]

@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import assert from 'assert'
-import { spawn, execFile } from 'child_process'
+import cpd, { spawn, execFile } from 'child_process'
 import WProcessStatus from '../src/WProcessStatus.mjs'
 
 
@@ -397,6 +397,76 @@ describe('WProcessStatus', function() {
         assert.strict.deepEqual(leftovers(), [])
     })
 
+    it('輸入json寫檔失敗時reject字串(固定前綴加整理後之原因), 不啟動執行檔, 不殘留寫到一半之暫存檔(R-PS-LIST-01 規則7)', async function() {
+        let writeBak = fs.writeFileSync
+        let spawnBak = cpd.spawn
+        let nSpawn = 0
+        let nWrite = 0
+        cpd.spawn = function(...args) {
+            nSpawn++
+            return spawnBak.apply(this, args)
+        }
+        fs.writeFileSync = function(fp, data, ...rest) {
+            if (/fpIn/.test(path.basename(String(fp)))) {
+                nWrite++
+                writeBak.call(this, fp, '{"na', ...rest) //寫到一半
+                throw Object.assign(new Error(`ENOSPC: no space left on device,\nwrite '${fp}'`), { code: 'ENOSPC' })
+            }
+            return writeBak.call(this, fp, data, ...rest)
+        }
+        let err = null
+        try {
+            err = await WProcessStatus('System').then(() => null, (e) => e)
+        }
+        finally {
+            fs.writeFileSync = writeBak
+            cpd.spawn = spawnBak
+        }
+        assert.strict.deepEqual(nWrite, 1) //前提: 寫檔確曾失敗
+        assert.strict.ok(typeof err === 'string', String(err))
+        assert.strict.deepEqual(err, 'can not write input file: Error: operation failed (code ENOSPC)') //原因由fsWriteJson提供(原生錯誤只留代碼)
+        assert.strict.deepEqual(nSpawn, 0)
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    //callWithProg, 令執行檔改為指定之node腳本(攔截child_process.spawn, 其餘照常), 回傳reject之值(未reject回傳null)與攔截次數
+    async function callWithProg(code, opt) {
+        let spawnBak = cpd.spawn
+        let n = 0
+        cpd.spawn = function(prog, args, ...rest) {
+            if (/processStatus\.exe$/i.test(String(prog))) {
+                n++
+                return spawnBak.call(this, process.execPath, ['-e', code], ...rest)
+            }
+            return spawnBak.call(this, prog, args, ...rest)
+        }
+        try {
+            let err = await WProcessStatus('System', opt).then(() => null, (e) => e)
+            return { err, n }
+        }
+        finally {
+            cpd.spawn = spawnBak
+        }
+    }
+
+    it('執行檔以非0離開碼結束時, reject訊息保留code[N]:前綴, 其後之輸出經整理(遮憑證、單行、長度上限)(R-PS-LIST-01 規則5)', async function() {
+        let r = await callWithProg(`process.stdout.write('boot failed password=abc123\\n\\tpostgres://u1:pw1234@db:5432/a \\u202e' + 'x'.repeat(500)); process.exitCode = 3`)
+        assert.strict.deepEqual(r.n, 1) //前提: 確由替代之執行檔回報
+        assert.strict.ok(typeof r.err === 'string', String(r.err))
+        assert.strict.ok(r.err.startsWith('code[3]: boot failed password=*** postgres://***@db:5432/a ?xxx'), r.err)
+        assert.strict.deepEqual([...r.err].length, 203) //200字元+'...'
+        assert.strict.ok(r.err.endsWith('x...'), r.err)
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('逾時時, reject訊息保留timeout[Nms]:前綴, 其後之輸出經整理(R-PS-LIST-01 規則5)', async function() {
+        let r = await callWithProg(`process.stdout.write('step1\\nBearer tok.en.1 '); setInterval(() => {}, 1000)`, { timeout: 3000 })
+        assert.strict.deepEqual(r.n, 1)
+        assert.strict.ok(typeof r.err === 'string', String(r.err))
+        assert.strict.deepEqual(r.err, 'timeout[3000ms]: step1 Bearer ***')
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
     it('暫存夾路徑含中文與空白時查詢正常(路徑經base64傳給執行檔, 執行檔寫出之json讀回)', async function() {
         let envBak = { TEMP: process.env.TEMP, TMP: process.env.TMP }
         let fdZh = path.join(fdTmpAbs, '測試 中文 資料夾')
@@ -577,6 +647,12 @@ describe('fmtState', function() {
     it('遮罩前先取前2000個字元(UTF-16碼元)為視窗, 其後之內容不計', function() {
         assert.strict.deepEqual(fmtState('x' + ' '.repeat(1998) + 'yz'), 'x y') //視窗恰含y(索引1999), 不含z
         assert.strict.deepEqual(fmtState('x' + ' '.repeat(1999) + 'yz'), 'x') //視窗止於空白
+    })
+
+    it('憑證跨越視窗(2000字元)之截點時整段遮罩, 不輸出其前段', function() {
+        let k = 'k'.repeat(3000)
+        assert.strict.deepEqual(fmtState(`error: postgres://u1:${k}@db:5432/a end`), 'error: postgres://***')
+        assert.strict.deepEqual(fmtState(`error: password=${k} end`), 'error: password=***')
     })
 
     it('遮憑證不因其前後有控制字元或換行而失效', function() {
