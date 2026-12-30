@@ -58,7 +58,7 @@ console.log(rs.map((v) => ({ pid: v.pid, ram: v.ram, status: v.status, parentAli
 |---|---|---|
 | processStatus.exe | 列出指定程序名稱之 pid、記憶體、使用者、狀態、執行檔路徑與父行程(僅 Windows) | 本套件 GitHub repo 之 `bin/`(釘選提交，網址見 `bin/manifest.json`) |
 
-- 首次使用到 `WProcessStatus` 時自動下載(或預先呼叫 `ensureBins()`)，以 `bin/manifest.json` 所載之 SHA-256 與大小校驗後存於 `<套件根>/bin-cache/<sha256>/`；之後自快取取得(亦校驗，不符即重新取得)。安裝時不下載。快取資料夾須可寫(下載時寫入)。查詢時交換用之暫存 json 寫於作業系統暫存資料夾(`os.tmpdir()`，檔名為 `_wps_fpIn_<pid>.<亂數>.json` 與 `_wps_fpOut_<pid>.<亂數>.json`)，查詢結束即刪除。
+- 首次使用到 `WProcessStatus` 時自動下載(或預先呼叫 `ensureBins()`)，以 `bin/manifest.json` 所載之 SHA-256 與大小校驗後存於 `<套件根>/bin-cache/<sha256>/`；之後自快取取得(亦校驗，不符即重新取得)。安裝時不下載。快取資料夾須可寫(下載時寫入)。查詢時交換用之暫存 json 寫於作業系統暫存資料夾(`os.tmpdir()`，檔名為 `_wps_fpIn_<pid>.<亂數>.json` 與 `_wps_fpOut_<pid>.<亂數>.json`)，查詢結束即刪除(例外見〈已知限制〉)。
 - 建置環境：processStatus.exe 以 Python 3.13(3.13.17)、PyInstaller 6.22.3、psutil 7.2.2 建置，原始碼在 `srcPython/`。選 Python 3.13 而非 3.14，是因部署環境含 Windows Server 2016：Python 3.13 官方文件載明支援 Windows 8.1 以上，3.14 載明為 Windows 10 以上，對 Server 2016 不明確。僅提供此一版執行檔，不做雙版本或自動降級。Python 3.13 之安全修補維護至 2029-10，屆時再評估是否改用較新版本重建。
 - 環境變數：
   - `W_BIN_CACHE=<資料夾>`：快取改放 `<資料夾>/w-process-status/`(套件所在之 `node_modules` 唯讀時使用，多套件可共用同一資料夾)。
@@ -97,21 +97,54 @@ catch (err) {
 
 `WProcessStatus(name, opt)` 回傳名稱為 `name` 之程序清單(名稱不分大小寫)，各項欄位如下：
 
-| 欄位 | 內容 |
-|---|---|
-| `name`、`pid`、`ram`(KB)、`username`、`status` | 程序名稱、pid、記憶體、使用者、狀態(`running`、`stopped` 等) |
-| `exe` | 執行檔路徑；無權限或無路徑(如 `System`)時為 `null` |
-| `ppid` | 建立該程序之父行程 pid；無法取得時為 `null`。Windows 不會於父行程結束後更新 `ppid`，其所指行程可能已不存在，或 pid 已被其他行程重用 |
-| `parentAlive` | 父行程是否存活：`true` 存活；`false` 父行程已結束，或其 pid 已被其他行程重用(比對 `ppid` 所指行程與本程序之建立時間，判定同 psutil 之 `Process.parent()`)；`null` 無法判定(查詢時發生例外，如無權限)，或本無父行程(`ppid` 為 0 或自身，如 `System`、`System Idle Process`) |
+| 欄位 | 內容 | 何時為 `null` |
+|---|---|---|
+| `name` | 程序名稱 | 必有值 |
+| `pid` | 程序之 pid | 必有值 |
+| `ram` | 記憶體用量(KB) | 無法取得時(無權限，或查詢途中該程序已結束) |
+| `username` | 執行該程序之使用者 | 無權限時(未提升權限時之多數系統程序，如 `csrss.exe`)，或查詢途中該程序已結束 |
+| `status` | 狀態(`running`、`stopped` 等)，無法取得時為 `unknown` | 必有值 |
+| `exe` | 執行檔路徑 | 無權限或無路徑時(如 `System`、`System Idle Process`)，或查詢途中該程序已結束 |
+| `ppid` | 建立該程序之父行程 pid。Windows 不會於父行程結束後更新 `ppid`，其所指行程可能已不存在，或 pid 已被其他行程重用 | 無法取得時 |
+| `parentAlive` | 父行程是否存活：`true` 存活；`false` 父行程已結束，或其 pid 已被其他行程重用(比對 `ppid` 所指行程與本程序之建立時間，判定同 psutil 之 `Process.parent()`) | 無法判定時(查詢時發生例外，如無權限)，或本無父行程(`ppid` 為 0 或自身，如 `System`、`System Idle Process`) |
 
+- 各欄逐一查詢：某程序之某欄無法取得時只有該欄為 `null`，該程序仍列出，其他程序不受影響。`System Idle Process` 只有 `exe` 與 `parentAlive` 為 `null`，其餘欄位有值。查無相符之程序時為空陣列。
 - 回收孤兒程序時，**只有 `parentAlive === false` 才可視為孤兒**，`null` 不可視為孤兒。建議再以 `exe` 限定自家執行檔路徑、必要時以 `status` 交叉確認後才處置。
 - 建立時間取自系統時鐘，父子行程建立之間若系統時間被往回調整，存活之父行程可能被誤判為 `false`。
 - `exe` 與 `parentAlive` 只對名稱相符之程序查詢，其值與呼叫當下之權限有關。
-- `opt.timeout`(毫秒，預設不限時)：執行檔超過時限即關閉(含其子程序)並 reject `timeout[Nms]: ...`。未給或非預期之輸入(0、負數、`Infinity`、`'10s'` 等非數字字串)皆視為不限時；`opt` 須為一般物件(原型為 `Object.prototype` 或 `null`)且只讀其自有屬性 `timeout`，`opt` 為類別實例、陣列、函數、含繼承鍵之物件等非一般物件時，其 `timeout` 不採用(視為不限時)。已知限制：逾時被強制結束時，PyInstaller 單檔執行檔之解壓夾(暫存夾下之 `_MEI*`，每次約 14～15 MB，Python 3.13 建置之執行檔實測仍會殘留)不會自行清除，需由使用端或系統清理暫存夾；正常結束不會殘留。
-- 執行檔內部失敗時，reject 訊息帶上其回報之 `state`，例如 `output[] is not an array, state[error: ...]`；`state` 與 `output[...]` 內之原值(執行檔輸出非陣列時)皆來自外部程序，經整理後才帶入：遮憑證(網址帳密、`password=` 類鍵值對、Bearer；儲存路徑不遮)，換行、Tab 等空白類壓成一個空白，其餘控制字元(含 C1 控制字元、雙向覆寫與隔離、零寬字元、BOM)換成 `?`，並限制為最多 200 個 code point(超過接 `...`)。執行檔以非 0 離開碼結束、逾時或無法啟動時，reject 訊息為 `code[N]: ...`、`timeout[Nms]: ...`、`spawn[代碼]: ...`，前綴之後為執行檔之輸出，經同一整理(單行、遮憑證，含前綴最多 200 個 code point)。輸入用之暫存檔無法寫入(如磁碟已滿)時 reject `can not write input file: ...` 並清除該檔，不啟動執行檔。失敗之原因只經 reject 交給使用端，本套件不另輸出至 console。
+- `name` 與 `opt` 於呼叫當下即讀取完畢，呼叫後再改動 `opt` 不影響本次查詢。
+- `opt.timeout`(毫秒，預設不限時)：執行檔超過時限即關閉(含其子程序)並 reject。未給或非預期之輸入(0、負數、`Infinity`、`'10s'` 等非數字字串)皆視為不限時；`opt` 須為一般物件(原型為 `Object.prototype` 或 `null`)且只讀其自有屬性，`opt` 為類別實例、陣列、函數、含繼承鍵之物件等非一般物件時，其 `timeout` 不採用(視為不限時)。
+- `opt` 之鍵有作用者只有 `timeout`；另會讀取 `debug`，其為 `true` 時再讀 `funLog`，兩者目前不影響結果亦不產生輸出；其餘鍵不讀取。
+
+### 失敗時之錯誤
+
+reject 之值一律為 `Error`，原因於 `err.message`，可依 `err.code` 分辨：
+
+| 情形 | `err.code` | `err.message` |
+|---|---|---|
+| 作業系統非 Windows | 無 | `operating system is not windows` |
+| `name` 不是非空字串 | 無 | `invalid name: must be a non-empty string` |
+| 無法取得執行檔 | `E_OFFLINE_MISSING`、`E_HASH_MISMATCH` 等(見〈外部執行檔〉) | 由取得執行檔之函數提供 |
+| 輸入用之暫存檔無法寫入(如磁碟已滿)，此時不啟動執行檔 | 系統錯誤碼(如 `ENOSPC`)，無系統錯誤碼時不帶 | `can not write input file: ...` |
+| 執行檔無法啟動 | `E_SPAWN` | `spawn[代碼]: ...` |
+| 執行檔逾時 | `E_TIMEOUT` | `timeout[Nms]: ...` |
+| 執行檔以非 0 離開碼結束 | `E_EXEC` | `code[N]: ...` |
+| 執行檔內部失敗，或其輸出不是陣列 | `E_EXEC` | `output[...] is not an array, state[...]`，例如 `output[] is not an array, state[error: ...]` |
+
+- 後四種訊息內來自執行檔之文字(`state[...]` 與 `output[...]` 內之原值，以及 `spawn`、`timeout`、`code` 之整段訊息)經整理後才帶入：遮憑證(網址帳密、`password=` 類鍵值對、Bearer；儲存路徑不遮)，換行、Tab 等空白類壓成一個空白，其餘控制字元(含 C1 控制字元、雙向覆寫與隔離、零寬字元、BOM)換成 `?`，超過 200 個 code point 者截斷並接 `...`(故各至多 203 個 code point)。
+- 執行檔回報之原因可含中文、日文等非 ASCII 字元(如暫存夾路徑、作業系統以本地語言提供之錯誤原因)，與系統字碼頁無關。
+- 失敗之原因只經 reject 交給使用端，本套件不另輸出至 console。
+
+### 已知限制
+
+- 逾時被強制結束時，PyInstaller 單檔執行檔之解壓夾(暫存夾下之 `_MEI*`，每次約 14～15 MB)不會自行清除，需由使用端或系統清理暫存夾；正常結束不會殘留。
+- 交換用之暫存 json 於下列情形可能殘留於作業系統暫存資料夾(`os.tmpdir()`)，不影響查詢結果；檔名為 `_wps_fpIn_<pid>.<亂數>.json` 與 `_wps_fpOut_<pid>.<亂數>.json`，`<pid>` 為呼叫端行程之 pid，該行程結束後即可刪除：
+  - 查詢結束時該檔被其他行程(如防毒軟體)開著，且重試約 0.3 秒後仍未釋放。
+  - 逾時後執行檔未能被結束，而於其後才寫出輸出檔：本套件於背景持續清除 30 秒，不延後 reject，亦不使呼叫端行程延後結束；呼叫端行程先結束，或執行檔於 30 秒後才寫出者會殘留。
+  - 查詢期間呼叫端行程被強制結束。
 
 #### Example 2D:
-> **Link:** [[dev source code](https://github.com/yuda-lyu/w-process-status/blob/master/g-2d.mjs)]
+> **Link:** [[dev source code](https://github.com/yuda-lyu/w-process-status/blob/master/g.mjs)]
 ```alias
 import WProcessStatus from './src/WProcessStatus.mjs'
 //import WProcessStatus from 'w-process-status/src/WProcessStatus.mjs'
@@ -161,16 +194,24 @@ async function test() {
     let orphans = rs.filter((v) => v.parentAlive === false)
     console.log('orphans', orphans.map((v) => v.pid))
 
-    //逾時設定, 執行檔超過3000毫秒未完成即關閉並reject
+    //逾時設定, 執行檔超過3000毫秒未完成即關閉並reject code為E_TIMEOUT之Error
     let rs2 = await WProcessStatus(name, { timeout: 3000 })
     console.log('rs2', rs2.length)
 
 }
 test()
     .catch((err) => {
-        console.log(err)
+        console.log(err.code, err.message)
     })
 ```
+
+## Breaking changes
+
+### 晚於 1.0.97
+- **reject 之值由字串改為 `Error`**：原為字串(如 `'timeout[3000ms]: ...'`)，現為 `Error`，原文字於 `err.message`，執行檔無法啟動、逾時、執行失敗者另帶 `err.code`(見〈失敗時之錯誤〉)。以字串處理者須改，例如 `err.startsWith('timeout[')` 改為 `err.code === 'E_TIMEOUT'`，`typeof err === 'string'` 之判斷移除，把 `err` 直接併入字串者改用 `err.message`(否則開頭多出 `Error: `)。
+- **`name` 無效之訊息**：由 `name is not an effective string` 改為 `invalid name: must be a non-empty string`。比對訊息全文者須改。
+- **`ram` 可能為 `null`**：原於某程序之記憶體用量無法取得時整個查詢失敗，現只有該欄為 `null` 而其餘照常列出。以 `ram` 加總或排序者須先排除 `null`。
+- **查詢途中結束之程序**：原可能不在清單，現於比對名稱後才結束者仍列出，無法取得之欄位為 `null`、`status` 為 `unknown`。
 
 ## Documentation
 To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-process-status/global.html).

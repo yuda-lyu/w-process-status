@@ -86,6 +86,34 @@ function listPids(imageName) {
 }
 
 
+//sleepSync, 同步等待毫秒(供攔截同步fs函數時使用, 此時事件迴圈不運轉)
+function sleepSync(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+
+//waitSync, 同步之偵測式等待, 逾時即拋錯
+function waitSync(fn, msg, timeoutMs = 20000) {
+    let t0 = Date.now()
+    while (!fn()) {
+        if (Date.now() - t0 > timeoutMs) {
+            throw new Error(`timed out: ${msg}`)
+        }
+        sleepSync(10)
+    }
+}
+
+
+//rejectErr, 取得reject之值: 須為Error(未reject或非Error者不通過), 其code須為所給者(null為不帶code)
+async function rejectErr(pm, code) {
+    let r = await pm.then((v) => ({ v }), (err) => ({ err }))
+    assert.strict.ok('err' in r, 'must be rejected')
+    assert.strict.ok(r.err instanceof Error, `rejected with a ${typeof r.err}: ${String(r.err)}`)
+    assert.strict.deepEqual('code' in r.err ? r.err.code : null, code, r.err.message)
+    return r.err
+}
+
+
 describe('WProcessStatus', function() {
 
     //check
@@ -140,11 +168,30 @@ describe('WProcessStatus', function() {
         fs.rmSync(fdt, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     })
 
-    it('test', async function() {
-        let r = await WProcessStatus('chrome.exe')
-        let b = r.length >= 0 //只要不出錯能回傳就算成功
-        assert.strict.deepEqual(b, true)
-        assert.strict.deepEqual(netCalls, [])
+    it('只列出名稱相符(不分大小寫)之行程: 以專屬名稱之子行程驗其名稱、pid、ppid、parentAlive與exe, 結束後即不在清單, 查無者為空陣列', async function() {
+
+        //複製node.exe為專屬名稱, 使清單恰為本測試所起之行程
+        let nameOwn = `wps-own-${process.pid}.exe`
+        let fpOwn = path.join(fdTmpAbs, nameOwn)
+        fs.copyFileSync(process.execPath, fpOwn)
+        assert.strict.deepEqual(await WProcessStatus(nameOwn), []) //對照: 尚未啟動時查無
+        assert.strict.deepEqual(netCalls, []) //執行檔自本機鏡像取得, 未連外網
+
+        let cp = spawn(fpOwn, ['-e', `console.log('ready'); setTimeout(() => {}, 120000)`], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+        try {
+            await readFirstLine(cp) //子行程已就緒
+            for (let name of [nameOwn, nameOwn.toUpperCase()]) {
+                let rs = await WProcessStatus(name)
+                assert.strict.deepEqual(rs.length, 1, name)
+                let { name: pname, pid, ppid, parentAlive, exe } = rs[0]
+                assert.strict.deepEqual({ pname, pid, ppid, parentAlive }, { pname: nameOwn, pid: cp.pid, ppid: process.pid, parentAlive: true })
+                assert.strict.deepEqual(exe.toLowerCase(), fpOwn.toLowerCase())
+            }
+        }
+        finally {
+            await killAndWait(cp)
+        }
+        assert.strict.deepEqual(await WProcessStatus(nameOwn), [])
     })
 
     //以本行程之node.exe造子行程, 不依賴本機是否開著chrome
@@ -154,7 +201,7 @@ describe('WProcessStatus', function() {
     let keysAll = ['name', 'pid', 'ram', 'username', 'status', 'exe', 'ppid', 'parentAlive']
 
     it('各項含exe、ppid, 父行程存活時parentAlive為true, 既有欄位不變(Gitea #55 項1, 驗證建議1)', async function() {
-        let cp = spawn(process.execPath, ['-e', codeReady], { stdio: ['ignore', 'pipe', 'ignore'] })
+        let cp = spawn(process.execPath, ['-e', codeReady], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
         try {
             await readFirstLine(cp) //子行程已就緒
             let rs = await WProcessStatus(nameNode)
@@ -181,8 +228,8 @@ describe('WProcessStatus', function() {
     it('父行程已結束時parentAlive為false, ppid仍為原父行程之pid(Gitea #55 項1, 驗證建議2)', async function() {
 
         //mid, 中介行程啟動孫行程(detached)後印出其pid; 孫行程之父行程為mid
-        let codeMid = `let cp = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(codeSleep)}], { detached: true, stdio: 'ignore' }); cp.unref(); console.log(cp.pid); ${codeSleep}`
-        let mid = spawn(process.execPath, ['-e', codeMid], { stdio: ['ignore', 'pipe', 'ignore'] })
+        let codeMid = `let cp = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(codeSleep)}], { detached: true, stdio: 'ignore', windowsHide: true }); cp.unref(); console.log(cp.pid); ${codeSleep}`
+        let mid = spawn(process.execPath, ['-e', codeMid], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
         let pidOrphan = null
         try {
             pidOrphan = Number(await readFirstLine(mid))
@@ -234,11 +281,119 @@ describe('WProcessStatus', function() {
         assert.strict.deepEqual(r.parentAlive, null)
     })
 
+    it('各欄何時為null(README〈回傳欄位與選項〉): System Idle Process只有exe與parentAlive為null, 其餘欄位有值', async function() {
+        let rs = await WProcessStatus('System Idle Process')
+        assert.strict.deepEqual(rs.length, 1)
+        let { ram, ...rest } = rs[0]
+        assert.strict.deepEqual(rest, {
+            name: 'System Idle Process',
+            pid: 0,
+            username: 'NT AUTHORITY\\SYSTEM',
+            status: 'running',
+            exe: null,
+            ppid: 0,
+            parentAlive: null,
+        })
+        assert.strict.ok(Number.isInteger(ram) && ram >= 0, String(ram))
+    })
+
+    it('無權限查詢使用者之系統行程仍列出: username為null(有權限時為字串), 其餘欄位照常', async function() {
+        let rs = await WProcessStatus('csrss.exe')
+        assert.strict.ok(rs.length > 0)
+        for (let r of rs) {
+            assert.strict.deepEqual(Object.keys(r).sort(), [...keysAll].sort())
+            assert.strict.deepEqual(r.name.toLowerCase(), 'csrss.exe')
+            assert.strict.ok(Number.isInteger(r.ram) && r.ram > 0, String(r.ram))
+            assert.strict.ok(r.username === null || (typeof r.username === 'string' && r.username !== ''), String(r.username))
+            assert.strict.ok(Number.isInteger(r.ppid) && r.ppid > 0, String(r.ppid))
+        }
+    })
+
+    it('執行檔回報之null欄位原樣回傳, 不因此略過該項或失敗', async function() {
+        let items = [
+            { name: 'a.exe', pid: 1, ram: null, username: null, status: 'unknown', exe: null, ppid: null, parentAlive: null },
+            { name: 'a.exe', pid: 2, ram: 3, username: 'u', status: 'running', exe: 'C:\\a.exe', ppid: 1, parentAlive: true },
+        ]
+        let readBak = fs.readFileSync
+        fs.readFileSync = function(fp, ...rest) {
+            if (/fpOut/.test(path.basename(String(fp)))) {
+                return JSON.stringify(items)
+            }
+            return readBak.call(this, fp, ...rest)
+        }
+        try {
+            assert.strict.deepEqual(await WProcessStatus('a.exe'), items)
+        }
+        finally {
+            fs.readFileSync = readBak
+        }
+    })
+
+    it('name與opt於呼叫當下即讀完: 呼叫後才改動opt者不影響本次查詢', async function() {
+
+        //呼叫後放寬: 仍依呼叫當下之1毫秒逾時
+        let opt = { timeout: 1 }
+        let pm = WProcessStatus('System', opt)
+        opt.timeout = 600000
+        let err = await rejectErr(pm, 'E_TIMEOUT')
+        assert.strict.match(err.message, /^timeout\[1ms\]/)
+
+        //呼叫後縮短: 仍不逾時
+        let opt2 = { timeout: 600000 }
+        let pm2 = WProcessStatus('System', opt2)
+        opt2.timeout = 1
+        assert.strict.ok(Array.isArray(await pm2))
+
+        //讀取時點: 函數返回時已讀過一次, 其後不再讀
+        let n = 0
+        let pm3 = WProcessStatus('System', {
+            get timeout() {
+                n++
+                return 600000
+            },
+        })
+        assert.strict.deepEqual(n, 1)
+        await pm3
+        assert.strict.deepEqual(n, 1)
+    })
+
+    it('name無效時reject固定訊息之Error(不帶輸入值, 不帶code), 不啟動執行檔(輸入參數之檢測機制 V19)', async function() {
+        let spawnBak = cpd.spawn
+        let nSpawn = 0
+        cpd.spawn = function(...args) {
+            nSpawn++
+            return spawnBak.apply(this, args)
+        }
+        try {
+            for (let v of ['', null, undefined, 123, true, [], {}, new String('System'), Symbol('x')]) { // eslint-disable-line no-new-wrappers
+                let err = await rejectErr(WProcessStatus(v), null)
+                assert.strict.deepEqual(err.message, 'invalid name: must be a non-empty string')
+            }
+        }
+        finally {
+            cpd.spawn = spawnBak
+        }
+        assert.strict.deepEqual(nSpawn, 0)
+    })
+
+    it('非Windows時reject為Error(不帶code)', async function() {
+        let desc = Object.getOwnPropertyDescriptor(process, 'platform')
+        let pm = null
+        Object.defineProperty(process, 'platform', { ...desc, value: 'linux' })
+        try {
+            pm = WProcessStatus('System') //作業系統於進入時即判定
+        }
+        finally {
+            Object.defineProperty(process, 'platform', desc)
+        }
+        let err = await rejectErr(pm, null)
+        assert.strict.deepEqual(err.message, 'operating system is not windows')
+    })
+
     it('opt.timeout: 逾時即reject且訊息開頭為timeout[Nms], 逾時後執行檔無殘留(Gitea #55 項2, 驗證建議4)', async function() {
         let pidsBefore = await listPids('processStatus.exe')
-        let err = await WProcessStatus(nameNode, { timeout: 1 })
-            .then(() => null, (e) => e)
-        assert.strict.match(String(err), /^timeout\[1ms\]/)
+        let err = await rejectErr(WProcessStatus(nameNode, { timeout: 1 }), 'E_TIMEOUT')
+        assert.strict.match(err.message, /^timeout\[1ms\]/)
 
         //逾時後本次啟動之processStatus.exe(含PyInstaller單檔之子行程)須皆已結束: 偵測至無新增之pid(他處同時執行者不計)
         let left = []
@@ -272,12 +427,12 @@ describe('WProcessStatus', function() {
         }
     })
 
-    //執行檔內部失敗時離開碼仍為0, 原因只印於stdout; 以攔截fs.writeFileSync令輸入json損壞(或缺檔), 由真執行檔自行失敗
+    //執行檔內部失敗時離開碼仍為0, 原因只印於stdout; 以攔截fs.writeFileSync令輸入json損壞(或缺檔), 由真執行檔自行失敗; fnData接收內容與路徑, 回傳reject之訊息
     async function failWithFpIn(fnData) {
         let writeBak = fs.writeFileSync
         fs.writeFileSync = function(fp, data, ...rest) {
             if (/fpIn/.test(path.basename(String(fp)))) {
-                data = fnData(data)
+                data = fnData(data, String(fp))
                 if (data === null) {
                     return //不寫入, 執行檔讀不到輸入
                 }
@@ -285,7 +440,7 @@ describe('WProcessStatus', function() {
             return writeBak.call(this, fp, data, ...rest)
         }
         try {
-            return await WProcessStatus('System').then(() => null, (e) => e)
+            return (await rejectErr(WProcessStatus('System'), 'E_EXEC')).message
         }
         finally {
             fs.writeFileSync = writeBak
@@ -294,7 +449,6 @@ describe('WProcessStatus', function() {
 
     it('state: 執行檔內部失敗時reject訊息帶上state(原因), 不再只剩output[] is not an array(Gitea #55 項3)', async function() {
         let err = await failWithFpIn(() => '{') //損壞之輸入json
-        assert.strict.ok(typeof err === 'string', String(err))
         assert.strict.match(err, /^output\[\] is not an array, state\[error: .*line 1 column.*\]$/)
     })
 
@@ -315,7 +469,6 @@ describe('WProcessStatus', function() {
             process.env.TEMP = envBak.TEMP
             process.env.TMP = envBak.TMP
         }
-        assert.strict.ok(typeof err === 'string', String(err))
         let m = err.match(/^output\[\] is not an array, state\[(.*)\]$/)
         assert.strict.ok(m, err)
         assert.strict.deepEqual(m[1].length, 203) //200字元+'...'
@@ -331,7 +484,20 @@ describe('WProcessStatus', function() {
         return fs.readdirSync(fd).filter((v) => /fpIn|fpOut/.test(v))
     }
 
-    //callWithOutput, 令WProcessStatus讀到指定之執行檔輸出文字(攔截fs.readFileSync對fpOut之讀取, 其餘照常), 回傳reject之值(未reject回傳null)
+    //chkNoBackground, 查詢已落定且執行檔已結束者不再於背景清除: 同名檔於其後出現時不被刪除(觀察時間大於背景清除之間隔0.5秒)
+    async function chkNoBackground(fps) {
+        for (let fp of fps) {
+            fs.writeFileSync(fp, '1')
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1200))
+        let left = fps.filter((fp) => fs.existsSync(fp))
+        for (let fp of fps) {
+            fs.rmSync(fp, { force: true })
+        }
+        assert.strict.deepEqual(left, fps)
+    }
+
+    //callWithOutput, 令WProcessStatus讀到指定之執行檔輸出文字(攔截fs.readFileSync對fpOut之讀取, 其餘照常), 回傳reject之訊息
     async function callWithOutput(text) {
         let readBak = fs.readFileSync
         fs.readFileSync = function(fp, ...rest) {
@@ -341,7 +507,7 @@ describe('WProcessStatus', function() {
             return readBak.call(this, fp, ...rest)
         }
         try {
-            return await WProcessStatus('System').then(() => null, (e) => e)
+            return (await rejectErr(WProcessStatus('System'), 'E_EXEC')).message
         }
         finally {
             fs.readFileSync = readBak
@@ -386,22 +552,22 @@ describe('WProcessStatus', function() {
         assert.strict.deepEqual(fs.existsSync(got.fpIn), false)
         assert.strict.deepEqual(fs.existsSync(got.fpOut), false)
         assert.strict.deepEqual(leftovers(), [])
+        await chkNoBackground([got.fpIn, got.fpOut])
     })
 
     it('暫存檔: 執行檔內部失敗或輸出非陣列而reject時亦已清除', async function() {
-        let err1 = await failWithFpIn(() => '{')
-        assert.strict.ok(typeof err1 === 'string', String(err1))
+        await failWithFpIn(() => '{')
         assert.strict.deepEqual(leftovers(), [])
-        let err2 = await callWithOutput('"abc"')
-        assert.strict.ok(typeof err2 === 'string', String(err2))
+        await callWithOutput('"abc"')
         assert.strict.deepEqual(leftovers(), [])
     })
 
-    it('輸入json寫檔失敗時reject字串(固定前綴加整理後之原因), 不啟動執行檔, 不殘留寫到一半之暫存檔(R-PS-LIST-01 規則7)', async function() {
+    it('輸入json寫檔失敗時reject帶系統錯誤碼之Error(固定前綴加整理後之原因), 不啟動執行檔, 不殘留寫到一半之暫存檔(R-PS-LIST-01 規則7)', async function() {
         let writeBak = fs.writeFileSync
         let spawnBak = cpd.spawn
         let nSpawn = 0
         let nWrite = 0
+        let fpIn = ''
         cpd.spawn = function(...args) {
             nSpawn++
             return spawnBak.apply(this, args)
@@ -409,6 +575,7 @@ describe('WProcessStatus', function() {
         fs.writeFileSync = function(fp, data, ...rest) {
             if (/fpIn/.test(path.basename(String(fp)))) {
                 nWrite++
+                fpIn = String(fp)
                 writeBak.call(this, fp, '{"na', ...rest) //寫到一半
                 throw Object.assign(new Error(`ENOSPC: no space left on device,\nwrite '${fp}'`), { code: 'ENOSPC' })
             }
@@ -416,21 +583,46 @@ describe('WProcessStatus', function() {
         }
         let err = null
         try {
-            err = await WProcessStatus('System').then(() => null, (e) => e)
+            err = await rejectErr(WProcessStatus('System'), 'ENOSPC')
         }
         finally {
             fs.writeFileSync = writeBak
             cpd.spawn = spawnBak
         }
         assert.strict.deepEqual(nWrite, 1) //前提: 寫檔確曾失敗
-        assert.strict.ok(typeof err === 'string', String(err))
-        assert.strict.deepEqual(err, 'can not write input file: Error: operation failed (code ENOSPC)') //原因由fsWriteJson提供(原生錯誤只留代碼)
+        assert.strict.deepEqual(err.message, 'can not write input file: Error: operation failed (code ENOSPC)') //原因由fsWriteJson提供(原生錯誤只留代碼)
+        assert.strict.deepEqual(nSpawn, 0)
+        assert.strict.deepEqual(leftovers(), [])
+        await chkNoBackground([fpIn])
+    })
+
+    it('輸入json寫檔失敗而無系統錯誤碼者(暫存夾名稱為Windows所不允許)reject不帶code之Error, 不啟動執行檔', async function() {
+        let envBak = { TEMP: process.env.TEMP, TMP: process.env.TMP }
+        let spawnBak = cpd.spawn
+        let nSpawn = 0
+        cpd.spawn = function(...args) {
+            nSpawn++
+            return spawnBak.apply(this, args)
+        }
+        let fdBad = path.join(fdTmpAbs, 'con')
+        process.env.TEMP = fdBad
+        process.env.TMP = fdBad
+        let err = null
+        try {
+            err = await rejectErr(WProcessStatus('System'), null)
+        }
+        finally {
+            process.env.TEMP = envBak.TEMP
+            process.env.TMP = envBak.TMP
+            cpd.spawn = spawnBak
+        }
+        assert.strict.match(err.message, /^can not write input file: invalid fp: /)
         assert.strict.deepEqual(nSpawn, 0)
         assert.strict.deepEqual(leftovers(), [])
     })
 
-    //callWithProg, 令執行檔改為指定之node腳本(攔截child_process.spawn, 其餘照常), 回傳reject之值(未reject回傳null)與攔截次數
-    async function callWithProg(code, opt) {
+    //callWithProg, 令執行檔改為指定之node腳本(攔截child_process.spawn, 其餘照常), 回傳reject之訊息(其code須為codeErr)與攔截次數
+    async function callWithProg(code, codeErr, opt) {
         let spawnBak = cpd.spawn
         let n = 0
         cpd.spawn = function(prog, args, ...rest) {
@@ -441,8 +633,8 @@ describe('WProcessStatus', function() {
             return spawnBak.call(this, prog, args, ...rest)
         }
         try {
-            let err = await WProcessStatus('System', opt).then(() => null, (e) => e)
-            return { err, n }
+            let err = await rejectErr(WProcessStatus('System', opt), codeErr)
+            return { err: err.message, n }
         }
         finally {
             cpd.spawn = spawnBak
@@ -450,9 +642,8 @@ describe('WProcessStatus', function() {
     }
 
     it('執行檔以非0離開碼結束時, reject訊息保留code[N]:前綴, 其後之輸出經整理(遮憑證、單行、長度上限)(R-PS-LIST-01 規則5)', async function() {
-        let r = await callWithProg(`process.stdout.write('boot failed password=abc123\\n\\tpostgres://u1:pw1234@db:5432/a \\u202e' + 'x'.repeat(500)); process.exitCode = 3`)
+        let r = await callWithProg(`process.stdout.write('boot failed password=abc123\\n\\tpostgres://u1:pw1234@db:5432/a \\u202e' + 'x'.repeat(500)); process.exitCode = 3`, 'E_EXEC')
         assert.strict.deepEqual(r.n, 1) //前提: 確由替代之執行檔回報
-        assert.strict.ok(typeof r.err === 'string', String(r.err))
         assert.strict.ok(r.err.startsWith('code[3]: boot failed password=*** postgres://***@db:5432/a ?xxx'), r.err)
         assert.strict.deepEqual([...r.err].length, 203) //200字元+'...'
         assert.strict.ok(r.err.endsWith('x...'), r.err)
@@ -460,11 +651,264 @@ describe('WProcessStatus', function() {
     })
 
     it('逾時時, reject訊息保留timeout[Nms]:前綴, 其後之輸出經整理(R-PS-LIST-01 規則5)', async function() {
-        let r = await callWithProg(`process.stdout.write('step1\\nBearer tok.en.1 '); setInterval(() => {}, 1000)`, { timeout: 3000 })
+        let r = await callWithProg(`process.stdout.write('step1\\nBearer tok.en.1 '); setInterval(() => {}, 1000)`, 'E_TIMEOUT', { timeout: 3000 })
         assert.strict.deepEqual(r.n, 1)
-        assert.strict.ok(typeof r.err === 'string', String(r.err))
         assert.strict.deepEqual(r.err, 'timeout[3000ms]: step1 Bearer ***')
         assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('執行檔無法啟動時reject帶code為E_SPAWN之Error, 訊息保留spawn[代碼]:前綴, 暫存檔已清除且不啟動背景清除', async function() {
+        let spawnBak = cpd.spawn
+        let writeBak = fs.writeFileSync
+        let fpIn = ''
+        fs.writeFileSync = function(fp, ...rest) {
+            if (/fpIn/.test(path.basename(String(fp)))) {
+                fpIn = String(fp)
+            }
+            return writeBak.call(this, fp, ...rest)
+        }
+        cpd.spawn = function(prog, ...rest) {
+            if (/processStatus\.exe$/i.test(String(prog))) {
+                prog = path.join(fdTmpAbs, 'not-exist.exe')
+            }
+            return spawnBak.call(this, prog, ...rest)
+        }
+        try {
+            let err = await rejectErr(WProcessStatus('System'), 'E_SPAWN')
+            assert.strict.match(err.message, /^spawn\[ENOENT\]: /)
+        }
+        finally {
+            cpd.spawn = spawnBak
+            fs.writeFileSync = writeBak
+        }
+        assert.strict.deepEqual(leftovers(), [])
+        await chkNoBackground([fpIn])
+    })
+
+    it('state: 執行檔回報之系統錯誤原因為中文時可讀, 訊息格式仍為state[...]', async function() {
+        let r = await callWithProg(`process.stdout.write(Buffer.from('error: [WinError 5] 存取被拒。\\r\\n', 'utf8'))`, 'E_EXEC')
+        assert.strict.deepEqual(r.n, 1)
+        assert.strict.deepEqual(r.err, 'output[] is not an array, state[error: [WinError 5] 存取被拒。]')
+    })
+
+    for (let [lang, seg] of [['中文', '測試夾'], ['日文', 'テスト'], ['表情符號', '😀夾']]) {
+        it(`state: 暫存夾名稱含${lang}時, 真執行檔回報之原因可讀(與系統字碼頁無關), 訊息格式仍為state[...]`, async function() {
+            let envBak = { TEMP: process.env.TEMP, TMP: process.env.TMP }
+            let fd = path.join(fdTmpAbs, seg)
+            fs.mkdirSync(fd, { recursive: true })
+            process.env.TEMP = fd
+            process.env.TMP = fd
+            let fpIn = ''
+            let msg = ''
+            try {
+                msg = await failWithFpIn((data, fp) => {
+                    fpIn = fp
+                    return null //缺輸入檔
+                })
+            }
+            finally {
+                process.env.TEMP = envBak.TEMP
+                process.env.TMP = envBak.TMP
+            }
+            assert.strict.deepEqual(path.basename(path.dirname(fpIn)), seg) //前提: 路徑確含該名稱
+
+            //期望值由路徑獨立組出(python之repr將\跳脫為\\), 超過200個code point者截斷並接...
+            let full = [...`error: [Errno 2] No such file or directory: '${fpIn.replace(/\\/g, '\\\\')}'`]
+            let state = full.length > 200 ? full.slice(0, 200).join('') + '...' : full.join('')
+            assert.strict.deepEqual(msg, `output[] is not an array, state[${state}]`)
+            assert.strict.deepEqual(leftovers(fd), [])
+        })
+    }
+
+    //holdFile, 由另一行程以不允許刪除之方式開啟檔案(cmd之輸入重導), 開啟後才返回; release令其釋放並等其結束(皆為同步, 供攔截同步fs函數時使用)
+    let iHold = 0
+    function holdFile(fp) {
+        iHold++
+        let fpReady = path.join(fdTmpAbs, `hold-${iHold}.ready`)
+        let fpGate = path.join(fdTmpAbs, `hold-${iHold}.gate`)
+        let fpJs = path.join(fdTmpAbs, `hold-${iHold}.cjs`)
+        fs.writeFileSync(fpJs, `
+            let fs = require('fs')
+            fs.writeFileSync(${JSON.stringify(fpReady)}, '1')
+            let t0 = Date.now()
+            let t = setInterval(() => {
+                if (fs.existsSync(${JSON.stringify(fpGate)}) || Date.now() - t0 > 60000) {
+                    clearInterval(t)
+                }
+            }, 10)
+        `)
+        let cp = spawn('cmd.exe', ['/d', '/s', '/c', `""${process.execPath}" "${fpJs}" < "${fp}""`], { stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true })
+        waitSync(() => fs.existsSync(fpReady), 'holder is not ready')
+        let release = () => {
+            fs.writeFileSync(fpGate, '1')
+            waitSync(() => !isAlive(cp.pid), 'holder is still alive')
+        }
+        return { release }
+    }
+
+    it('暫存檔: 刪除當下被其他行程開著而稍後釋放者, 重試後仍清除, 不影響回傳', async function() {
+        let bak = { write: fs.writeFileSync, read: fs.readFileSync, unlink: fs.unlinkSync }
+        let holds = {}
+        let nBusy = { fpIn: 0, fpOut: 0 }
+        let kind = (fp) => (path.basename(String(fp)).match(/^_wps_(fpIn|fpOut)_/) || [])[1]
+        fs.writeFileSync = function(fp, ...rest) {
+            let r = bak.write.call(this, fp, ...rest)
+            if (kind(fp) === 'fpIn') {
+                holds.fpIn = holdFile(fp)
+            }
+            return r
+        }
+        fs.readFileSync = function(fp, ...rest) {
+            let r = bak.read.call(this, fp, ...rest)
+            if (kind(fp) === 'fpOut') {
+                holds.fpOut = holdFile(fp)
+            }
+            return r
+        }
+        fs.unlinkSync = function(fp, ...rest) {
+            try {
+                return bak.unlink.call(this, fp, ...rest)
+            }
+            catch (err) {
+                let k = kind(fp)
+                if (k && err.code !== 'ENOENT') {
+                    nBusy[k]++
+                    holds[k].release() //首次刪除失敗後才釋放
+                }
+                throw err
+            }
+        }
+        let rs = null
+        try {
+            rs = await WProcessStatus('System')
+        }
+        finally {
+            Object.assign(fs, { writeFileSync: bak.write, readFileSync: bak.read, unlinkSync: bak.unlink })
+            for (let h of Object.values(holds)) {
+                h.release()
+            }
+        }
+        assert.strict.deepEqual(rs.find((v) => v.pid === 4).name, 'System')
+        assert.strict.deepEqual(nBusy, { fpIn: 1, fpOut: 1 }) //前提: 兩檔之首次刪除確曾因占用而失敗
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('暫存檔: 始終無法刪除者不影響回傳與reject之原因', async function() {
+        let unlinkBak = fs.unlinkSync
+        let nTry = 0
+        fs.unlinkSync = function(fp, ...rest) {
+            if (/^_wps_/.test(path.basename(String(fp)))) {
+                nTry++
+                throw Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY' })
+            }
+            return unlinkBak.call(this, fp, ...rest)
+        }
+        try {
+            let rs = await WProcessStatus('System')
+            assert.strict.deepEqual(rs.find((v) => v.pid === 4).name, 'System')
+            assert.strict.deepEqual(await callWithOutput('123'), 'output[123] is not an array, state[success]')
+        }
+        finally {
+            fs.unlinkSync = unlinkBak
+        }
+        assert.strict.ok(nTry >= 4, String(nTry)) //前提: 兩次查詢各兩檔之刪除確皆失敗
+        assert.strict.deepEqual(leftovers().length, 4)
+        for (let v of leftovers()) {
+            fs.unlinkSync(path.join(fdTmpAbs, v))
+        }
+    })
+
+    //codeStuck, 替身執行檔(逾時後仍未結束者): 等fpGate出現後才寫出輸出檔並建立fpDone, 隨即結束
+    let codeStuck = (fpGate, fpDone) => `
+        let fs = require('fs')
+        let inp = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'))
+        process.stdout.on('error', () => {})
+        let t0 = Date.now()
+        let t = setInterval(() => {
+            if (fs.existsSync(${JSON.stringify(fpGate)}) || Date.now() - t0 > 60000) {
+                clearInterval(t)
+                fs.writeFileSync(inp.fpOut, '[]')
+                fs.writeFileSync(${JSON.stringify(fpDone)}, '1')
+            }
+        }, 20)
+    `
+
+    it('暫存檔: 逾時後執行檔未能結束者, reject不因此延後; 其後執行檔才寫出之輸出檔於背景清除', async function() {
+        let fpGate = path.join(fdTmpAbs, 'stuck.gate')
+        let fpDone = path.join(fdTmpAbs, 'stuck.done')
+        let spawnBak = cpd.spawn
+        let pid = null
+        cpd.spawn = function(prog, args, ...rest) {
+            if (/processStatus\.exe$/i.test(String(prog))) {
+                let cp = spawnBak.call(this, process.execPath, ['-e', codeStuck(fpGate, fpDone), '--', ...args], ...rest)
+                pid = cp.pid
+                return cp
+            }
+            if (/taskkill/i.test(String(prog))) {
+                return spawnBak.call(this, process.execPath, ['-e', 'process.exitCode = 1'], ...rest) //結束行程失敗之替身
+            }
+            return spawnBak.call(this, prog, args, ...rest)
+        }
+        try {
+            let err = await rejectErr(WProcessStatus('System', { timeout: 300 }), 'E_TIMEOUT')
+            assert.strict.match(err.message, /^timeout\[300ms\]/)
+            assert.strict.ok(isAlive(pid)) //落定時執行檔仍在
+            assert.strict.deepEqual(fs.existsSync(fpDone), false)
+        }
+        finally {
+            cpd.spawn = spawnBak
+            fs.writeFileSync(fpGate, '1')
+        }
+        assert.strict.ok(await waitUntil(() => fs.existsSync(fpDone))) //前提: 落定後確曾寫出輸出檔
+        assert.strict.ok(await waitUntil(() => leftovers().length === 0), JSON.stringify(leftovers()))
+        assert.strict.ok(await waitUntil(() => !isAlive(pid)))
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('背景清除不使呼叫端行程延後結束', async function() {
+        let fpGate = path.join(fdTmpAbs, 'host.gate')
+        let fpDone = path.join(fdTmpAbs, 'host.done')
+        let codeHost = `
+            import fs from 'fs'
+            import cpd from 'child_process'
+            import WProcessStatus from './src/WProcessStatus.mjs'
+            let spawnBak = cpd.spawn
+            cpd.spawn = function(prog, args, ...rest) {
+                if (/processStatus\\.exe$/i.test(String(prog))) {
+                    return spawnBak.call(this, process.execPath, ['-e', ${JSON.stringify(codeStuck(fpGate, fpDone))}, '--', ...args], ...rest)
+                }
+                if (/taskkill/i.test(String(prog))) {
+                    return spawnBak.call(this, process.execPath, ['-e', 'process.exitCode = 1'], ...rest)
+                }
+                return spawnBak.call(this, prog, args, ...rest)
+            }
+            let err = await WProcessStatus('System', { timeout: 300 }).then(() => null, (e) => e)
+            console.log(String(err && err.code))
+            fs.writeFileSync(${JSON.stringify(fpGate)}, '1')
+        `
+        let cp = spawn(process.execPath, ['--input-type=module', '-e', codeHost], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+        let pmExit = new Promise((resolve) => cp.once('exit', resolve))
+        let t = null
+        try {
+            assert.strict.deepEqual(await readFirstLine(cp), 'E_TIMEOUT')
+
+            //替身執行檔隨即結束, 呼叫端行程已無其他工作, 須於背景清除之期限(30秒)之前自行結束
+            let r = await Promise.race([
+                pmExit,
+                new Promise((resolve) => {
+                    t = setTimeout(() => resolve('still running'), 20000)
+                }),
+            ])
+            assert.strict.deepEqual(r, 0)
+            assert.strict.ok(fs.existsSync(fpDone))
+        }
+        finally {
+            clearTimeout(t)
+            await killAndWait(cp)
+            for (let v of leftovers()) {
+                fs.rmSync(path.join(fdTmpAbs, v), { force: true }) //呼叫端行程先結束者, 其後之輸出檔留在暫存夾(README〈已知限制〉)
+            }
+        }
     })
 
     it('暫存夾路徑含中文與空白時查詢正常(路徑經base64傳給執行檔, 執行檔寫出之json讀回)', async function() {
@@ -499,8 +943,8 @@ describe('WProcessStatus', function() {
             assert.strict.ok(Array.isArray(rs), `opt[${Object.prototype.toString.call(opt)}] => ${String(rs)}`)
         }
         let np = Object.assign(Object.create(null), { timeout: 1 })
-        let err = await WProcessStatus('System', np).then(() => null, (e) => e)
-        assert.strict.match(String(err), /^timeout\[1ms\]/)
+        let err = await rejectErr(WProcessStatus('System', np), 'E_TIMEOUT')
+        assert.strict.match(err.message, /^timeout\[1ms\]/)
 
         //自有之存取器(不可列舉)回傳有效值者生效, 且getter只被呼叫一次(每鍵只取一次)
         let n = 0
@@ -511,8 +955,8 @@ describe('WProcessStatus', function() {
                 return 1
             },
         })
-        let err2 = await WProcessStatus('System', acc).then(() => null, (e) => e)
-        assert.strict.match(String(err2), /^timeout\[1ms\]/)
+        let err2 = await rejectErr(WProcessStatus('System', acc), 'E_TIMEOUT')
+        assert.strict.match(err2.message, /^timeout\[1ms\]/)
         assert.strict.deepEqual(n, 1)
     })
 
@@ -528,14 +972,14 @@ describe('WProcessStatus', function() {
         }
         let err = null
         try {
-            err = await WProcessStatus('System', { timeout: 1 }).then(() => null, (e) => e)
+            err = await rejectErr(WProcessStatus('System', { timeout: 1 }), 'E_TIMEOUT')
         }
         finally {
             for (let k of names) {
                 console[k] = bak[k]
             }
         }
-        assert.strict.match(String(err), /^timeout\[1ms\]/)
+        assert.strict.match(err.message, /^timeout\[1ms\]/)
         assert.strict.deepEqual(calls, [])
     })
 
@@ -556,7 +1000,7 @@ describe('WProcessStatus', function() {
 
         //遮憑證(網址帳密, 鍵值對, Bearer), 儲存路徑不遮(Q3)
         let c = 'error: connect postgres://u1:pw1234@db:5432/a failed password=abc123 Bearer tok.en.1 at C:\\Users\\x\\a.json'
-        let m = String(await callWithOutput(JSON.stringify(c))).match(/^output\[(.*)\] is not an array, state\[success\]$/)
+        let m = (await callWithOutput(JSON.stringify(c))).match(/^output\[(.*)\] is not an array, state\[success\]$/)
         assert.strict.ok(m)
         for (let v of ['pw1234', 'abc123', 'tok.en.1']) {
             assert.strict.ok(!m[1].includes(v), m[1])
@@ -566,7 +1010,7 @@ describe('WProcessStatus', function() {
 
         //控制字元: 空白類(換行, U+2028)壓成一個空白, 其餘(C1, 雙向覆寫, 零寬)換成?, 不得外洩可使日誌斷行或隱藏內容之字元
         let t = 'a\u2028b\u202Ec\u0085d\r\ne\u200Bf\u0000g'
-        let r = String(await callWithOutput(JSON.stringify(t)))
+        let r = await callWithOutput(JSON.stringify(t))
         assert.strict.deepEqual(r, `output[a b?c?d e?f?g] ${s}`)
 
         //長度上限: 200個code point, 超過截斷並接...(不切開代理對)

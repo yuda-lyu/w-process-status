@@ -48,3 +48,15 @@
 - **3.13 與 3.14 的差別**:同一原始碼、同一 PyInstaller／psutil 版本,3.13 建出之執行檔 7,824,932 位元組(3.14 為 8,681,283);3.13.17 的 `codecs.open` 無棄用警告(`-W error::DeprecationWarning` 實測;3.14.3 同法會拋 `DeprecationWarning: codecs.open() is deprecated`);逾時殘留 `_MEI*` 兩版皆實測存在(3.14 為 13～17 MB,3.13 為 14.1～14.8 MB).
 - **量測受本機負載影響**:同機他套件測試並行時,單次執行 1.1～2.5 秒(空閒時約 0.77 秒),新舊檔差在雜訊內(±53 ms 以內);要比較只能取多次中位數並交錯執行,或在空閒時量.
 - **PyInstaller 輸出非可重現**:同一原始碼、同一環境重建所得雜湊不同,故清單 `sha256` 必須取自最終要放進 `bin/` 的那一份;本輪建置一次、複製兩份、`cmp` 確認 `bin/`＝`src/`.
+
+## 外審發現之處置與重建執行檔(pr1817,2026-12-30)
+
+- **`psutil.process_iter(attrs)` 只擋一部分例外**:`NoSuchProcess` 使該行程略過、`AccessDenied` 使該欄為 `None`,其餘 `OSError` 直接拋出而中斷整個列舉,拋出者是名稱不相符之行程亦然.本機掃描全部 86 個行程名稱(399 項)時 `memory_info` 無一為 `None`,只看真實資料會誤以為此路徑不會發生,須以替身重現.
+- **替身要換在正確之層**:`Process.memory_info`、`Process.ppid` 於公開層經包裝(記憶化),換公開方法得 `cache_deactivate` 之錯誤或沒有作用,須換 `psutil._psplatform.Process`;Windows 之 `ppid()` 本身即以 `ppid_map()` 取值,故「快照不可用」之替身要換本套件之 `getPpidMap`,換 `ppid_map` 會使兩條路同時失敗.
+- **`System Idle Process` 之 `username` 有值**:psutil 對 pid 0 與 4 固定回 `NT AUTHORITY\SYSTEM`,為 `null` 者只有 `exe` 與 `parentAlive`;`username` 為 `null` 的是 `csrss.exe`、`services.exe` 等未提升權限而無法查詢之系統行程.
+- **PyInstaller 執行檔之標準輸出**:導向管線時用系統 ANSI 字碼頁(繁體中文為 cp950),中文、日文成亂碼,表情符號使 `print` 拋 `UnicodeEncodeError` 而離開碼為 1.套件路徑本身含中文時,任何讀檔失敗之 `state` 都會是亂碼.以 `reconfigure(encoding='utf-8', errors='backslashreplace')` 處理,呼叫端不必改.
+- **要重現「檔案被占用而刪不掉」,不能用 node 開檔**:libuv 開檔時允許他人刪除,`unlink` 照樣成功.改以 `cmd /c "node x.cjs < 檔"`(輸入重導不允許刪除),且於攔截之同步 `fs` 函數內以 `spawn` 加 `Atomics.wait` 輪詢,可在「第一次刪除失敗」之後才放開,不靠時間猜.
+- **要重現「逾時後行程仍在」**:令 `taskkill` 之替身失敗,`execProcess` 於 3 秒後強制落定(`settle` 事件之 `code` 為 `null`);此時只知父行程之 pid,單檔執行檔之子行程仍可能寫檔,故以固定期限之背景清除處理,不以 pid 判定結束.
+- **`getOptReader` 之 `debug`、`funLog` 會被讀取而無作用**:只用 `rd.read` 時對無效值與讀取拋錯皆不輸出.說明文件寫「會讀取、無作用」,不寫成有診斷輸出.
+- **寫檔失敗而無系統錯誤碼**:暫存夾路徑含 Windows 保留名(如 `con`)時,`fsWriteJson` 回說明字串而非 `Error`,故帶 `code` 與否須分兩支.
+- **重建**:環境依 R-BIN-EXE-01 之流程備妥(下載與安裝合計不到 10 分鐘),建置約 7 秒.NuGet 之 `.sha512` 網址得 404,改由註冊頁取目錄(catalog)之 `packageHash` 比對.新舊執行檔以同一時刻並行查詢對拍(12 個名稱、279 項),鍵、順序、型別與 `name`、`username`、`exe`、`ppid`、`parentAlive` 之值 0 處不同.

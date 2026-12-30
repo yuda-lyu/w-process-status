@@ -3,13 +3,13 @@
   "pkg": "w-process-status",
   "mode": "pinned",
   "repo": "yuda-lyu/w-process-status",
-  "commit": "81284aaebbb9db5a9834273e3f2e2c751bede57f",
+  "commit": "eaa0b7cd5693c6d30a61ac63eb46f5edfe7c7178",
   "files": [
     {
       "name": "processStatus.exe",
       "path": "bin/processStatus.exe",
-      "sha256": "8faa78536f9cd06242c76dfd8cf199f955307dad286b5d6a8cfb1a4b9aa4875d",
-      "size": 7824932
+      "sha256": "de4efcaedda66af6162af4c0abbac8564ed5b583c5d20ef966d2bf8580b78526",
+      "size": 7826311
     }
   ]
 }
