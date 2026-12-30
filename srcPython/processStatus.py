@@ -35,9 +35,9 @@ def j2o(v):
 
 
 def o2j(v):
-    #物件轉json
+    #物件轉json, 非ASCII字元一律寫成\uXXXX(ensure_ascii之預設): 行程名稱與路徑可含未成對之代理碼元(Windows檔名所允許), 原樣輸出時無法以utf-8寫檔, 會使整個查詢失敗
     import json
-    return json.dumps(v, ensure_ascii=False)
+    return json.dumps(v)
 
 
 def str2b64(v):
@@ -65,13 +65,33 @@ def writeText(fn,str):
         f.write(str)
 
 
+def getVal(fun, dfv=None):
+    #逐欄取值: 任何例外(無權限, 查詢途中行程已結束, 其他系統錯誤)皆為dfv, 使單一行程之失敗只影響其該欄, 不使整個查詢失敗
+    try:
+        return fun()
+    except Exception:
+        return dfv
+
+
+def iterProcs(name):
+    #列舉名稱相符(不分大小寫)之行程, 依pid排序
+    #不用psutil.process_iter(attrs): 其只略過NoSuchProcess與AccessDenied, 任一行程(含名稱不相符者)之其他系統錯誤即中斷整個列舉; 且會對全部行程查username與memory_info
+    #建立Process或取名稱失敗者(多為列舉後已結束)無從比對名稱, 略過
+    for pid in psutil.pids():
+        proc = getVal(lambda: psutil.Process(pid))
+        pname = getVal(lambda: proc.name())
+        if pname and pname.lower() == name.lower():
+            yield proc, pname
+
+
+def getRam(proc):
+    #記憶體(rss, 轉kb), 無法取得為None
+    return getVal(lambda: proc.memory_info().rss // 1024)
+
+
 def getExe(proc):
     #執行檔路徑, 無權限或無路徑(如System回空字串, System Idle Process無權限)為None
-    #exe不放入process_iter之attrs: 會對全部行程查路徑, 每次執行多約2秒, 故只對名稱相符者查
-    try:
-        return proc.exe() or None
-    except Exception:
-        return None
+    return getVal(lambda: proc.exe() or None)
 
 
 def getPpidMap():
@@ -130,23 +150,18 @@ def listpcs(name, opt):
     result = []
     ppidMap = getPpidMap()
     cache = {}
-    for proc in psutil.process_iter(['pid', 'name', 'username', 'memory_info']):
-        if proc.info['name'] and proc.info['name'].lower() == name.lower():
-            try:
-                st = psutil.Process(proc.info['pid']).status()
-            except Exception:
-                st = 'unknown'
-            ppid = getPpid(proc, ppidMap)
-            result.append({
-                'name': proc.info['name'],
-                'pid': proc.info['pid'],
-                'ram': proc.info['memory_info'].rss // 1024, #轉kb
-                'username': proc.info['username'],
-                'status': st,
-                'exe': getExe(proc),
-                'ppid': ppid,
-                'parentAlive': getParentAlive(proc, ppid, cache),
-            })
+    for proc, pname in iterProcs(name):
+        ppid = getPpid(proc, ppidMap)
+        result.append({
+            'name': pname,
+            'pid': proc.pid,
+            'ram': getRam(proc),
+            'username': getVal(proc.username),
+            'status': getVal(proc.status, 'unknown'),
+            'exe': getExe(proc),
+            'ppid': ppid,
+            'parentAlive': getParentAlive(proc, ppid, cache),
+        })
 
     #print(result)
     #for p in result:
@@ -206,8 +221,18 @@ def core(b64):
     return state
 
 
+def setUtf8(f):
+    #標準輸出改以utf-8輸出: 導向管線時預設為系統ANSI字碼頁, 使含非ASCII字元(暫存夾路徑, 系統錯誤之原因)之state成亂碼, 或因該字碼頁無法表示而於print拋錯
+    #  無法以utf-8表示者(未成對之代理碼元)寫成跳脫碼; 讀取端(wsemi之execProcess)預設以utf-8解碼
+    f.reconfigure(encoding='utf-8', errors='backslashreplace')
+
+
 def run():
     import sys
+
+    #標準輸出與標準錯誤之編碼, 與系統字碼頁無關
+    setUtf8(sys.stdout)
+    setUtf8(sys.stderr)
 
     #由外部程序呼叫或直接給予檔案路徑
     state=''
