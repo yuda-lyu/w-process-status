@@ -2,6 +2,15 @@
 
 本檔記執行時之累積經驗,留給後續嘗試、執行、判斷.
 
+## 逾時殘留改由 `execProcess` 處理、`opt.timeout` 之警告(kp2068,2027-01-01)
+
+- **`useTmpFolder` 解決的是解壓夾,不含交換 json**:交換 json 由本套件寫入與讀回,位於系統暫存資料夾而不在該專用資料夾內;逾時後未結束之執行檔仍可能在其後寫出輸出檔.故 `src/cleanFiles.mjs` 之背景清除與 `onTrace` 之 `started`、`ended` 仍須保留,不可因殘留問題已解而一併刪除.
+- **`execProcess` 之 `exit` 事件不能用來提早停止背景清除**:它只表示父行程結束,單檔執行檔為父子兩行程,子行程仍可能寫檔.
+- **替身須真的讀 `TEMP`**:驗逾時後無殘留時,以 node 腳本之替身在 `process.env.TEMP` 下建立 `_MEI*` 並回報後才懸置,才確定[逾時前已解壓];只用真執行檔加很短之時限,可能還沒解壓就被終止而恆綠.
+- **逾時後不得於回覆當下斷言「無殘留」**:`execProcess` 於終止後約 3 秒仍未收到結束者先回覆,待執行檔結束才刪除專用資料夾;整機忙碌時終止本身即可能逾 3 秒.逾時之案以 `waitUntil` 等到條件成立才斷言.
+- **`rd.read` 換成 `rd.num` 時,取值與警告分開驗**:取值以多種輸入逐值比對改前改後(36 種 0 不同);警告每行程同一鍵只輸出一次,測試須以 `getOptReader.resetWarned()` 重設.判準(大於 0、計時器上限)寫錯時結果不變,因 `execProcess` 亦把 `0`、負數、`2147483648` 視為不限時,只有警告看得出,故逐值斷言警告(去掉判準之變異 4 項原皆存活).
+- **改前程式對照真執行檔量測時會留下 `_MEI*`**:逐一記下名稱並核對建立時刻後刪除,不以萬用字元刪(系統暫存資料夾內有他程式之同名夾).
+
 ## 手寫碼改用 wsemi 既有函數與診斷輸出整理(ps896,2026-12-14)
 
 - **`maskDiagCtrl` 與 `maskDiagText` 分工**:`maskDiagText` 只遮憑證、**不處理內嵌控制字元**,`maskDiagCtrl` 把 Unicode `Cc`/`Cf`/`Zl`/`Zp` 全換成 `?`(含 C1、雙向控制、零寬、BOM、U+2028/2029,手寫之 C0＋DEL 範圍漏掉這些).整理順序定為「取前 2000 字元 → `\s+` 併單一空白 → `maskDiagCtrl` → `maskDiagText` → trim → `strTruncate(…, { byCodePoint: true })`」:先併空白使換行/tab 為一格空白而非 `?`;先遮控制字元再遮憑證,使控制字元夾在憑證中間時仍遮得到;最後才截斷,使送出者即遮罩後之文字.`\s` 含 U+FEFF、U+2028、U+2029(併為空白),U+0085 不在 `\s` 內(為 `?`).行為差異:C0 非空白控制字元(ESC、NUL 等)原換空白、現為 `?`.
@@ -32,7 +41,7 @@
 - **pid 重用可實測**:Windows 的 pid 約 2600～3100 次短命行程啟動後會回到已結束行程的 pid(`tmp` 探測腳本:殺中介行程、以 `cmd /c set /p x=` 反覆起行程至 pid 相符,當下新行程存活),此時 `psutil.pid_exists(ppid)` 為 `True`(使用端若只用 `process.kill(ppid, 0)` 會判存活)而 `parentAlive` 為 `false`(新行程建立時間晚於孫行程).不放入 JS 測試(耗時且不確定),證據在報告.父行程已被 TerminateProcess 但他處仍握有其 handle 時,psutil 亦判不存在(`NoSuchProcess`),`parentAlive` 為 `false`.
 - **`parent()` 太慢,改自行實作等價判定**:`Process.ppid()` 在 Windows 每次呼叫 `ppid_map()`(全系統行程快照約 5 ms),`parent()` 每行程合計約 9 ms,94 個 `svchost.exe` 使查詢多約 0.77 秒;改為一次 `psutil._psplatform.ppid_map()`、同一 ppid 之父行程建立時間只查一次,多 67～179 ms(兩輪;剩餘部分為服務行程之 `create_time()` 走慢路徑,每個約 1.8 ms).自行實作須與 `parent()` 全行程逐一比對(兩輪各 264、262 個 0 筆不一致).
 - **Python 3.14 的 `codecs.open` 棄用警告進了 `state`**:當時工具鏈(3.14.3)建出之執行檔每次執行於 stderr 印 `DeprecationWarning: codecs.open() is deprecated`,`execProcess` 合併 stdout 與 stderr,故失敗原因前面多一行雜訊並占掉 200 字元上限;1.0.33 官方舊檔(內嵌 `python311.dll`)無此警告.改 `open(..., newline='')`(`codecs.open` 為二進位模式、不轉換換行).pr55b 起執行檔改 3.13 建置,該警告不再出現,`open` 仍保留(3.13、3.14 皆可用).
-- **逾時強制結束會留 `_MEI*`**:PyInstaller 單檔執行檔啟動時解壓到 `%TEMP%\_MEI*`,被 `taskkill /T /F` 結束則不會清除,實測每次逾時留一個(3.14 建置 13～17 MB;pr55b 以 3.13 建置重測為 14.1～14.8 MB,限制不變).測試把 `TEMP`/`TMP` 導到 `test/_tmp/WProcessStatus/tmp`(`os.tmpdir()` 與子行程皆跟著走),由 `after` 刪夾具即清掉;對使用端只能文件註明.
+- **逾時強制結束會留 `_MEI*`**:PyInstaller 單檔執行檔啟動時解壓到 `%TEMP%\_MEI*`,被 `taskkill /T /F` 結束則不會清除,實測每次逾時留一個(3.14 建置 13～17 MB;pr55b 以 3.13 建置重測為 14.1～14.8 MB,限制不變).測試把 `TEMP`/`TMP` 導到 `test/_tmp/WProcessStatus/tmp`(`os.tmpdir()` 與子行程皆跟著走),由 `after` 刪夾具即清掉;對使用端只能文件註明.(2027-01-01 起改以 `execProcess` 之 `useTmpFolder` 處理,不再殘留,見 kp2068 一節.)
 - **讓真執行檔自己失敗以測 `state`**:執行檔內部失敗時離開碼仍為 0,原因只印 stdout.測試攔截 `fs.writeFileSync`,對檔名結尾 `_fpIn.json` 的寫入改成損壞內容(`{`)或不寫,執行檔即回報 `error: ...`(json 錯誤或 `[Errno 2]`);長度上限用「`TEMP` 補長到 150 字元」讓路徑類錯誤超過 200 字元,斷言只依 `TEMP` 長度,不能假設套件所在路徑長短(變異副本放在更深處時曾因此誤紅).
 - **建置**:`./tmp/pr55/venv` 裝 `psutil==7.2.2`(2026-01-28 發布)、`pyinstaller==6.22.3`(2026-09-12);`python -m PyInstaller --noconfirm --distpath <tmp> --workpath <tmp> srcPython/processStatus.spec` 約 7～10 秒.同一原始碼重建所得雜湊不同(PyInstaller 非可重現建置),故先定稿原始碼再建置、建置後才寫清單.`build.bat` 之 `-F` 會覆寫 spec,且第二行 `build.spec` 檔名不符,不要直接跑.PyInstaller 分析不會寫 `srcPython/__pycache__`,但以 `importlib` 載入 `srcPython/processStatus.py` 做探測會(須 `-B`/`sys.dont_write_bytecode`).
 - **清單釘選提交與代理不得提交之衝突**:換執行檔後清單 `sha256`/`size` 可由代理更新,`commit` 欄須為含新檔之提交,代理做不到;`unit-binManifest` 的「pinned commit」一案必紅直到主控兩步提交(先提交執行檔,再 `genBinManifest --commit`).
@@ -57,6 +66,6 @@
 - **PyInstaller 執行檔之標準輸出**:導向管線時用系統 ANSI 字碼頁(繁體中文為 cp950),中文、日文成亂碼,表情符號使 `print` 拋 `UnicodeEncodeError` 而離開碼為 1.套件路徑本身含中文時,任何讀檔失敗之 `state` 都會是亂碼.以 `reconfigure(encoding='utf-8', errors='backslashreplace')` 處理,呼叫端不必改.
 - **要重現「檔案被占用而刪不掉」,不能用 node 開檔**:libuv 開檔時允許他人刪除,`unlink` 照樣成功.改以 `cmd /c "node x.cjs < 檔"`(輸入重導不允許刪除),且於攔截之同步 `fs` 函數內以 `spawn` 加 `Atomics.wait` 輪詢,可在「第一次刪除失敗」之後才放開,不靠時間猜.
 - **要重現「逾時後行程仍在」**:令 `taskkill` 之替身失敗,`execProcess` 於 3 秒後強制落定(`settle` 事件之 `code` 為 `null`);此時只知父行程之 pid,單檔執行檔之子行程仍可能寫檔,故以固定期限之背景清除處理,不以 pid 判定結束.
-- **`getOptReader` 之 `debug`、`funLog` 會被讀取而無作用**:只用 `rd.read` 時對無效值與讀取拋錯皆不輸出.說明文件寫「會讀取、無作用」,不寫成有診斷輸出.
+- **`getOptReader` 之 `debug`、`funLog` 會被讀取而無作用**:只用 `rd.read` 時對無效值與讀取拋錯皆不輸出.說明文件寫「會讀取、無作用」,不寫成有診斷輸出.(2027-01-01 起 `timeout` 改用 `rd.num`,兩者已有作用,見 kp2068 一節.)
 - **寫檔失敗而無系統錯誤碼**:暫存夾路徑含 Windows 保留名(如 `con`)時,`fsWriteJson` 回說明字串而非 `Error`,故帶 `code` 與否須分兩支.
 - **重建**:環境依 R-BIN-EXE-01 之流程備妥(下載與安裝合計不到 10 分鐘),建置約 7 秒.NuGet 之 `.sha512` 網址得 404,改由註冊頁取目錄(catalog)之 `packageHash` 比對.新舊執行檔以同一時刻並行查詢對拍(12 個名稱、279 項),鍵、順序、型別與 `name`、`username`、`exe`、`ppid`、`parentAlive` 之值 0 處不同.

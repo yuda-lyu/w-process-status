@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import assert from 'assert'
 import cpd, { spawn, execFile } from 'child_process'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
 import WProcessStatus from '../src/WProcessStatus.mjs'
 
 
@@ -130,7 +131,7 @@ describe('WProcessStatus', function() {
     let fetchBak = null
     let netCalls = []
 
-    //暫存夾, 執行時之交換json與PyInstaller單檔執行檔之解壓夾(_MEI*)皆落於os.tmpdir(), 逾時被強制結束時解壓夾不會自行清除, 故導到測試專用夾由after清除
+    //暫存夾, 執行時之交換json與PyInstaller單檔執行檔之解壓夾(_MEI*, 位於execProcess所建之wsemi-exec-*內)皆落於os.tmpdir(), 呼叫端行程先結束等情形會留下(README〈已知限制〉), 故導到測試專用夾由after清除
     let fdTmpAbs = path.resolve(fdt, 'tmp')
 
     before(function() {
@@ -404,6 +405,128 @@ describe('WProcessStatus', function() {
         })
         assert.strict.deepEqual(left, [])
         assert.strict.ok(b)
+        await waitUntil(() => extracts().length === 0) //終止後逾3秒仍未結束者(整機忙碌時即可能如此)先回覆, 待其結束才刪除解壓夾, 故等待後才斷言(以下逾時之案同)
+        assert.strict.deepEqual(extracts(), []) //解壓夾亦無殘留(R-PS-LIST-01 規則10)
+    })
+
+    it('解壓夾: 執行檔解壓於其專用之暫存資料夾(wsemi-exec-*), 正常結束、逾時與內部失敗後暫存夾皆無殘留(R-PS-LIST-01 規則10)', async function() {
+        //watch, 呼叫期間持續查看暫存夾, 回傳所見過之解壓夾(其上層與名稱前綴)
+        let watch = async (fn) => {
+            let seen = new Set()
+            let t = setInterval(() => {
+                for (let v of extracts()) {
+                    seen.add(v.replace(/(_MEI|wsemi-exec-)[^\\/]*/g, '$1'))
+                }
+            }, 10)
+            try {
+                await fn()
+            }
+            finally {
+                clearInterval(t)
+            }
+            return [...seen].sort()
+        }
+        for (let i = 0; i < 2; i++) {
+            let seen = await watch(async () => {
+                assert.strict.ok(Array.isArray(await WProcessStatus('System')))
+            })
+            assert.strict.deepEqual(seen, ['wsemi-exec-', path.join('wsemi-exec-', '_MEI')]) //不直接解壓於暫存夾
+            assert.strict.deepEqual(extracts(), [])
+        }
+        assert.strict.match(await failWithFpIn(() => null), /^output\[\] is not an array/)
+        assert.strict.deepEqual(extracts(), [])
+
+        //逾時: 以替身執行檔確定其已建立解壓夾且未自行結束(真執行檔之逾時見上一案)
+        let fpMade = path.join(fdTmpAbs, 'extract.made')
+        let r = await callWithProg(`
+            let fs = require('fs')
+            let fd = require('path').join(process.env.TEMP, '_MEI9992')
+            fs.mkdirSync(fd)
+            fs.writeFileSync(fd + '/base.dll', 'x')
+            fs.writeFileSync(${JSON.stringify(fpMade)}, process.env.TEMP + '|' + process.env.TMP)
+            setInterval(() => {}, 1000)
+        `, 'E_TIMEOUT', { timeout: 3000 })
+        assert.strict.deepEqual(r.n, 1)
+        let [fdTemp, fdTmp] = fs.readFileSync(fpMade, 'utf8').split('|') //前提: 確已建立
+        fs.unlinkSync(fpMade)
+        assert.strict.deepEqual([path.dirname(fdTemp).toLowerCase(), fdTmp], [fdTmpAbs.toLowerCase(), fdTemp])
+        assert.strict.match(path.basename(fdTemp), /^wsemi-exec-/)
+        await waitUntil(() => extracts().length === 0)
+        assert.strict.deepEqual(extracts(), [])
+    })
+
+    it('解壓夾: 建不出專用之暫存資料夾時reject帶code為E_SPAWN之Error, 不啟動執行檔, 暫存檔已清除', async function() {
+        let mkdtempBak = fs.mkdtempSync
+        let spawnBak = cpd.spawn
+        let n = 0
+        fs.mkdtempSync = () => {
+            throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+        }
+        cpd.spawn = function(...a) {
+            n++
+            return spawnBak.apply(this, a)
+        }
+        try {
+            let err = await rejectErr(WProcessStatus('System'), 'E_SPAWN')
+            assert.strict.deepEqual(err.message, 'tmpFolder[ENOSPC]: can not create a temporary folder for the child process')
+        }
+        finally {
+            fs.mkdtempSync = mkdtempBak
+            cpd.spawn = spawnBak
+        }
+        assert.strict.deepEqual(n, 0)
+        assert.strict.deepEqual(leftovers(), [])
+    })
+
+    it('opt.debug: 恰為true時timeout給了而非預期者輸出一則警告(不含其值, 每行程一次), 未給或有效者不警告; 結果皆不變(R-PS-LIST-01 規則4)', async function() {
+        let secret = 'sec-5d1e'
+        let trap = Object.defineProperty({ debug: true }, 'timeout', {
+            get: () => {
+                throw new Error(secret)
+            },
+        })
+        let msgWarn = '[w-process-status WProcessStatus] invalid opt.timeout: must be a number of milliseconds greater than 0 and at most 2147483647, using default null'
+        let warnBak = console.warn
+        let warns = []
+        let run = async (opt) => {
+            warns = []
+            console.warn = (...a) => warns.push(a)
+            try {
+                let rs = await WProcessStatus('System', opt)
+                assert.strict.ok(Array.isArray(rs))
+            }
+            finally {
+                console.warn = warnBak
+            }
+            return warns
+        }
+        try {
+            getOptReader.resetWarned()
+            for (let opt of [{ timeout: secret }, { timeout: secret, debug: 1 }, { timeout: secret, debug: 'true' }, { debug: true }, { timeout: null, debug: true }, { timeout: '60000', debug: true }]) {
+                assert.strict.deepEqual(await run(opt), [], JSON.stringify(opt))
+            }
+            assert.strict.deepEqual((await run({ timeout: secret, debug: true })).map((a) => a.length === 1 ? a[0] : a), [msgWarn])
+            assert.strict.deepEqual(await run({ timeout: -1, debug: true }), []) //每行程一次
+
+            //數值而超出範圍者(0、負數、超過計時器上限)亦警告: execProcess亦視為不限時, 故只由警告看得出
+            for (let timeout of [0, -1, 2147483648]) {
+                getOptReader.resetWarned()
+                assert.strict.deepEqual(await run({ timeout, debug: true }), [[msgWarn]], String(timeout))
+            }
+
+            //讀取拋錯者同; 給了funLog者只經funLog
+            getOptReader.resetWarned()
+            let logs = []
+            trap.funLog = (...a) => logs.push(a)
+            assert.strict.deepEqual(await run(trap), [])
+            assert.strict.deepEqual(logs.length, 1)
+            assert.strict.deepEqual(logs[0][0], msgWarn)
+            assert.strict.deepEqual([logs[0][1].fn, logs[0][1].key], ['w-process-status WProcessStatus', 'timeout'])
+            assert.strict.ok(!JSON.stringify(logs).includes(secret))
+        }
+        finally {
+            getOptReader.resetWarned()
+        }
     })
 
     it('opt.timeout: 足夠長則正常回傳', async function() {
@@ -478,6 +601,19 @@ describe('WProcessStatus', function() {
         let root = path.parse(fdTmpAbs).root.replace(/\\/g, '\\\\')
         assert.strict.ok(m[1].startsWith(`error: [Errno 2] No such file or directory: '${root}`), m[1])
     })
+
+    //extracts, 執行檔之解壓夾殘留檢查: 暫存夾下之專用暫存資料夾(wsemi-exec-*)與解壓夾(_MEI*, 含位於專用者內), 回傳相對路徑
+    function extracts(fd = fdTmpAbs) {
+        let ls = (p) => {
+            try {
+                return fs.readdirSync(p)
+            }
+            catch (err) {
+                return [] //查看當下已被刪除
+            }
+        }
+        return ls(fd).filter((v) => /^(_MEI|wsemi-exec-)/.test(v)).flatMap((v) => [v, ...ls(path.join(fd, v)).filter((k) => /^_MEI/.test(k)).map((k) => path.join(v, k))])
+    }
 
     //暫存檔(交換用json)殘留檢查: 檔名含fpIn或fpOut者(正常與失敗路徑皆須清除)
     function leftovers(fd = fdTmpAbs) {
@@ -654,6 +790,7 @@ describe('WProcessStatus', function() {
         let r = await callWithProg(`process.stdout.write('step1\\nBearer tok.en.1 '); setInterval(() => {}, 1000)`, 'E_TIMEOUT', { timeout: 3000 })
         assert.strict.deepEqual(r.n, 1)
         assert.strict.deepEqual(r.err, 'timeout[3000ms]: step1 Bearer ***')
+        await waitUntil(() => leftovers().length === 0)
         assert.strict.deepEqual(leftovers(), [])
     })
 
